@@ -15,6 +15,8 @@ A Windows desktop translation tool based on Baidu Translate API, supporting glob
 - 🔔 **通知提醒**：Windows 桌面通知显示翻译结果
 - ⌨️ **全局快捷键**：`F9` 触发翻译（可自定义）
 - 🚀 **快速便捷**：翻译结果自动复制到剪贴板，直接粘贴使用
+- 🧰 **托盘常驻**：托盘图标提供“打开配置文件 / 退出”，无控制台窗口
+- 📦 **便携 exe**：单个 `TranslationTool.exe`，无需安装 Python
 - 🔒 **配置安全**：本地配置文件不会上传到 GitHub
 
 ---
@@ -28,16 +30,36 @@ translation-tool/
 ├── translator.py            # 百度翻译核心逻辑
 ├── hotkey_listener.py       # 快捷键监听主程序
 ├── text_filters.py          # 剪贴板文本过滤规则
+├── app_paths.py             # 路径/日志（兼容源码与打包）
+├── assets/                  # 程序图标
+├── tools/make_icon.py       # 重新生成图标
+├── build.spec               # PyInstaller 打包配置
+├── build.bat                # 一键打包脚本
+├── version_info.txt         # exe 版本信息
 ├── requirements.txt         # Python 依赖包列表
 ├── requirements-dev.txt     # 测试依赖
+├── requirements-build.txt   # 打包依赖
 ├── tests/                   # pytest 单元测试
-├── 启动翻译助手.bat          # Windows 启动脚本
+├── .github/workflows/       # 自动构建/发布
+├── 启动翻译助手.bat          # 源码启动脚本
 ├── README.md                # 项目说明文档
 ├── LICENSE                  # 开源许可证
 └── .gitignore               # Git 忽略规则
 ```
 
 > `config.json` 需要用户本地自行创建，里面包含 API 密钥，不应上传到 GitHub。
+
+---
+
+## ⬇️ 下载即用（Windows 便携版）
+
+到 [Releases](https://github.com/wsc-123/translation-tool/releases) 下载 `TranslationTool.exe`，放到任意目录双击运行即可，不需要安装 Python。
+
+1. 首次运行会在 exe 旁边生成 `config.json`，并自动用记事本打开
+2. 填入百度翻译 APP ID 和密钥，保存后重新启动
+3. 托盘出现“译”图标，按 `F9` 或鼠标侧键开始翻译
+
+> 单文件 exe 首次启动会解压到临时目录，可能需要 1–2 秒；如果公司电脑拦截，请把整个目录加入白名单或改用源码运行。
 
 ---
 
@@ -180,6 +202,8 @@ python hotkey_listener.py
 | `F9` | 翻译剪贴板内容 |
 | 鼠标上侧键 | 自动复制选中文本并翻译 |
 | 复制英文文本 | 自动弹窗显示中文译文 |
+| 托盘图标左键/双击 | 打开 `config.json` |
+| 托盘图标右键 | 打开配置文件 / 退出 |
 | `Ctrl+Shift+Q` | 退出程序 |
 
 ---
@@ -268,6 +292,8 @@ keyboard       # 全局快捷键监听
 mouse          # 鼠标侧键监听
 pyperclip      # 剪贴板操作
 winotify       # Windows 通知
+pystray        # 托盘图标
+Pillow         # 托盘图标渲染
 ```
 
 ---
@@ -283,9 +309,26 @@ py -3 -m pytest
 
 ---
 
+## 📦 自己打包 exe | Build
+
+安装打包依赖后执行：
+
+```bash
+py -3 -m pip install -r requirements-build.txt
+py -3 -m PyInstaller --noconfirm --clean build.spec
+```
+
+或者直接双击 `build.bat`。产物是 `dist\TranslationTool.exe`（单文件、无控制台窗口）。
+
+- `build.spec` 已排除 numpy/pandas/PyQt 等无关模块，控制体积
+- `config.example.json` 和 `assets/icon.ico` 会一起打进 exe
+- 推送 `v*` 标签时，GitHub Actions 会自动跑测试、打包并创建 Release
+
+---
+
 ## 💡 开机自启动（可选）| Auto-start
 
-1. 右键 `启动翻译助手.bat` 创建快捷方式
+1. 给 `TranslationTool.exe`（或源码版 `启动翻译助手.bat`）创建快捷方式
 2. 按 `Win+R`，输入 `shell:startup` 打开启动文件夹
 3. 将快捷方式放入该文件夹
 
@@ -294,6 +337,8 @@ py -3 -m pytest
 ## ⚠️ 注意事项 | Notes
 
 - 需要先创建本地 `config.json` 并填写百度翻译 API 密钥
+- 打包版首次运行会自动生成 `config.json` 并用记事本打开；源码版需要手动复制模板
+- 打包版的配置放在 exe 旁边，日志写到 `%LOCALAPPDATA%\QuickTranslationTool\app.log`
 - `config.json` 已被 `.gitignore` 忽略，请不要上传到 GitHub
 - 确保网络连接正常（需访问百度翻译 API）
 - 被翻译的文本会发送到百度翻译 API
@@ -311,8 +356,8 @@ py -3 -m pytest
 
 ### 提示未找到 config.json
 
-- 复制 `config.example.json` 为 `config.json`
-- 检查 `config.json` 是否和 `hotkey_listener.py` 在同一目录
+- 打包版：首次运行会在 exe 旁边自动生成；如果没有生成，检查 exe 所在目录是否可写
+- 源码版：复制 `config.example.json` 为 `config.json`，确保和 `hotkey_listener.py` 在同一目录
 
 ### 快捷键无响应
 

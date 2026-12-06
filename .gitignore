@@ -11,6 +11,14 @@ __pycache__/
 venv/
 env/
 ENV/
+.venv/
+
+# 打包产物
+build/
+dist/
+
+# 测试缓存
+.pytest_cache/
 
 # IDE 配置
 .vscode/

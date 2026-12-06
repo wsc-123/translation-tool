@@ -1,7 +1,16 @@
 import keyboard
 import json
+import logging
 import queue
+import shutil
+import subprocess
 import threading
+try:
+    import pystray
+    from PIL import Image
+except ImportError:
+    pystray = None
+    Image = None
 try:
     import mouse
 except ImportError:
@@ -26,6 +35,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from text_filters import is_probably_english_text, normalize_text
 from translator import BaiduTranslator, ConfigError, TranslationError
+import app_paths
 
 DEFAULT_HOTKEYS = {
     'clipboard_translate': 'f9',
@@ -64,9 +74,9 @@ class TranslationHotkey:
     def __init__(self):
         """初始化快捷键监听器"""
         try:
-            self.translator = BaiduTranslator()
+            self.translator = BaiduTranslator(str(app_paths.config_path()))
         except ConfigError as e:
-            print(f"配置错误: {e}")
+            logging.error("配置错误: %s", e)
             self.show_notification("配置错误", str(e))
             raise SystemExit(1) from e
 
@@ -88,12 +98,12 @@ class TranslationHotkey:
         self.auto_suspended_until = 0
         self.auto_translation_lock = threading.Lock()
         self.dpi_awareness_enabled = False
+        self.tray_icon = None
 
     def load_config(self):
         """加载 config.json。"""
         try:
-            config_path = SCRIPT_DIR / 'config.json'
-            with config_path.open('r', encoding='utf-8') as f:
+            with app_paths.config_path().open('r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return {}
@@ -242,19 +252,19 @@ class TranslationHotkey:
     def start_auto_clipboard_monitor(self):
         """启动后台剪贴板监听。"""
         if not self.auto_translate.get('enabled', True):
-            print("英文自动弹窗翻译：已关闭")
+            logging.info("英文自动弹窗翻译：已关闭")
             return
 
         if tk is None:
-            print("未检测到 tkinter，英文自动弹窗翻译功能不可用。")
+            logging.warning("未检测到 tkinter，英文自动弹窗翻译功能不可用。")
             return
 
         monitor = threading.Thread(target=self.clipboard_monitor_loop, daemon=True)
         monitor.start()
-        print(
-            "英文自动弹窗翻译：已开启 "
-            f"(最少 {self.auto_translate['min_length']} 字符 / "
-            f"{self.auto_translate['min_words']} 个英文词)"
+        logging.info(
+            "英文自动弹窗翻译：已开启 (最少 %s 字符 / %s 个英文词)",
+            self.auto_translate['min_length'],
+            self.auto_translate['min_words'],
         )
 
     def clipboard_monitor_loop(self):
@@ -725,6 +735,44 @@ class TranslationHotkey:
         except tk.TclError:
             pass
 
+    def open_config_file(self):
+        """用系统默认程序打开 config.json。"""
+        path = app_paths.config_path()
+        try:
+            os.startfile(str(path))
+        except OSError:
+            try:
+                subprocess.Popen(['notepad.exe', str(path)])
+            except OSError as exc:
+                logging.warning("无法打开 config.json: %s", exc)
+
+    def start_tray(self):
+        """启动托盘图标；缺少 pystray/Pillow 时静默跳过。"""
+        if pystray is None or Image is None:
+            logging.info("未安装 pystray/Pillow，托盘图标不可用")
+            return
+
+        try:
+            image = Image.open(app_paths.icon_path())
+            image.load()
+        except Exception as exc:
+            logging.warning("加载托盘图标失败: %s", exc)
+            return
+
+        menu = pystray.Menu(
+            pystray.MenuItem('打开配置文件', lambda icon, item: self.open_config_file(), default=True),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem('退出', lambda icon, item: self.stop()),
+        )
+        self.tray_icon = pystray.Icon(
+            'translation-tool',
+            image,
+            f'{app_paths.APP_TITLE} - F9 翻译',
+            menu,
+        )
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        logging.info("托盘图标已启动")
+
     def show_notification(self, title, message):
         """显示Windows通知"""
         try:
@@ -736,19 +784,26 @@ class TranslationHotkey:
             )
             toast.show()
         except Exception as e:
-            print(f"通知显示失败: {e}")
+            logging.warning("通知显示失败: %s", e)
 
     def start(self):
         """启动快捷键监听"""
         self.setup_ui()
+        self.start_tray()
 
-        print("翻译助手已启动！")
-        print("使用方法：")
-        print(f"1. 复制中文文本 (Ctrl+C)，按 {self.clipboard_hotkey.upper()} 翻译剪贴板")
-        print(f"2. 选中文本，按鼠标上侧键自动复制并翻译")
-        print("3. 复制英文文本时自动弹窗翻译")
-        print("4. 翻译结果自动复制到剪贴板")
-        print(f"\n按 {self.exit_hotkey.upper()} 退出程序\n")
+        logging.info("翻译助手已启动！")
+        logging.info("使用方法：")
+        logging.info("1. 复制中文文本 (Ctrl+C)，按 %s 翻译剪贴板", self.clipboard_hotkey.upper())
+        logging.info("2. 选中文本，按鼠标上侧键自动复制并翻译")
+        logging.info("3. 复制英文文本时自动弹窗翻译")
+        logging.info("4. 翻译结果自动复制到剪贴板")
+        logging.info("按 %s 退出程序", self.exit_hotkey.upper())
+
+        if app_paths.is_frozen():
+            self.show_notification(
+                "翻译助手已启动",
+                f"F9 翻译剪贴板，{self.exit_hotkey.upper()} 退出",
+            )
 
         # 注册快捷键；回调只负责派发，耗时工作交给后台线程
         keyboard.add_hotkey(
@@ -758,7 +813,7 @@ class TranslationHotkey:
         keyboard.add_hotkey(self.exit_hotkey, lambda: self.stop())
 
         if mouse is None:
-            print("未安装 mouse 库，鼠标侧键功能不可用。请运行 pip install -r requirements.txt")
+            logging.warning("未安装 mouse 库，鼠标侧键功能不可用。请运行 pip install -r requirements.txt")
         else:
             mouse.on_button(
                 lambda: self.run_in_background(self.translate_selection),
@@ -779,11 +834,18 @@ class TranslationHotkey:
         if self.stop_event.is_set():
             return
 
-        print("\n翻译助手已退出")
+        logging.info("翻译助手已退出")
         self.stop_event.set()
         keyboard.unhook_all()
         if mouse is not None:
             mouse.unhook_all()
+
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()
+            except Exception as exc:
+                logging.warning("关闭托盘图标失败: %s", exc)
+            self.tray_icon = None
 
         if self.root is not None:
             self.ui_queue.put(('stop',))
@@ -817,18 +879,56 @@ def acquire_single_instance():
         return True
 
 
-if __name__ == '__main__':
-    if not acquire_single_instance():
-        print("翻译助手已在运行，无需重复启动。")
+def _show_toast(title, message):
+    """在还没有主程序实例时也能弹通知。"""
+    try:
+        Notification(
+            app_id="翻译助手",
+            title=title,
+            msg=message,
+            duration="long"
+        ).show()
+    except Exception:
+        pass
+
+
+def ensure_config():
+    """首次运行时从示例生成 config.json，并打开让用户填写密钥。"""
+    config = app_paths.config_path()
+    if config.exists():
+        return True
+
+    example = app_paths.example_config_path()
+    try:
+        shutil.copyfile(example, config)
+    except OSError as exc:
+        logging.error("生成 config.json 失败: %s", exc)
+        _show_toast("配置错误", "未找到 config.json，且无法自动生成。")
+        return False
+
+    logging.info("已生成 config.json: %s", config)
+    _show_toast("首次使用", "已生成 config.json，请填写百度翻译 APP ID 和密钥，保存后重新启动。")
+
+    try:
+        os.startfile(str(config))
+    except OSError:
         try:
-            Notification(
-                app_id="翻译助手",
-                title="翻译助手",
-                msg="程序已经在运行了",
-                duration="short"
-            ).show()
-        except Exception:
-            pass
+            subprocess.Popen(['notepad.exe', str(config)])
+        except OSError as exc:
+            logging.warning("无法打开 config.json: %s", exc)
+
+    return False
+
+
+if __name__ == '__main__':
+    app_paths.setup_logging()
+
+    if not acquire_single_instance():
+        logging.info("翻译助手已在运行，无需重复启动。")
+        _show_toast("翻译助手", "程序已经在运行了")
+        sys.exit(0)
+
+    if not ensure_config():
         sys.exit(0)
 
     app = TranslationHotkey()
