@@ -5,7 +5,11 @@
   },
   "translation": {
     "from_lang": "zh",
-    "to_lang": "en"
+    "to_lang": "en",
+    "max_chunk_chars": 1400,
+    "min_interval": 1.1,
+    "timeout": 10,
+    "max_retries": 2
   },
   "hotkeys": {
     "clipboard_translate": "f9",
@@ -16,10 +20,15 @@
     "enabled": true,
     "from_lang": "en",
     "to_lang": "zh",
-    "min_length": 3,
-    "min_words": 1,
+    "min_length": 10,
+    "min_words": 2,
     "min_letter_ratio": 0.45,
     "poll_interval": 0.3,
     "popup_seconds": 0
+  },
+  "history": {
+    "enabled": true,
+    "persist": false,
+    "max_items": 50
   }
 }
