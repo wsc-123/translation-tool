@@ -58,12 +58,19 @@ class RateLimiter:
 
 
 class BaiduTranslator:
-    def __init__(self, config_path='config.json'):
-        """初始化翻译器，加载配置"""
+    def __init__(self, config_path='config.json', config=None):
+        """初始化翻译器；传入 config 时直接使用该配置（用于设置页测试）。"""
         self.config_path = Path(config_path)
         if not self.config_path.is_absolute():
             self.config_path = Path(__file__).resolve().with_name(config_path)
 
+        if config is None:
+            config = self._read_config()
+
+        self._apply_config(config)
+
+    def _read_config(self):
+        """从 config.json 读取配置。"""
         if not self.config_path.exists():
             raise ConfigError(
                 "未找到 config.json。请先复制 config.example.json 为 config.json，"
@@ -72,10 +79,12 @@ class BaiduTranslator:
 
         try:
             with self.config_path.open('r', encoding='utf-8') as f:
-                config = json.load(f)
+                return json.load(f)
         except json.JSONDecodeError as exc:
             raise ConfigError(f"config.json 格式错误: {exc}") from exc
 
+    def _apply_config(self, config):
+        """校验并应用配置。"""
         try:
             self.app_id = config['baidu']['app_id']
             self.secret_key = config['baidu']['secret_key']

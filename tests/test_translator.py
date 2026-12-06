@@ -9,6 +9,20 @@ def test_split_text_keeps_short_text_intact():
     assert BaiduTranslator.split_text("hello world", 100) == ["hello world"]
 
 
+def test_translator_accepts_config_dict(tmp_path):
+    translator = BaiduTranslator(
+        config_path=str(tmp_path / 'config.json'),
+        config={
+            'baidu': {'app_id': 'app', 'secret_key': 'secret'},
+            'translation': {'from_lang': 'zh', 'to_lang': 'en'},
+        },
+    )
+
+    assert translator.app_id == 'app'
+    assert translator.from_lang == 'zh'
+    assert translator.max_chunk_chars == 1400
+
+
 def test_split_text_returns_empty_for_blank_text():
     assert BaiduTranslator.split_text("   \n  ", 100) == []
 

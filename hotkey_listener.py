@@ -18,9 +18,11 @@ except ImportError:
 try:
     import tkinter as tk
     from tkinter import ttk
-except ImportError:
+    TK_IMPORT_ERROR = None
+except Exception as exc:  # 打包环境缺 Tcl/Tk 时降级运行
     tk = None
     ttk = None
+    TK_IMPORT_ERROR = exc
 import pyperclip
 from winotify import Notification
 import time
@@ -36,6 +38,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from text_filters import is_probably_english_text, normalize_text
 from translator import BaiduTranslator, ConfigError, TranslationError
 import app_paths
+from history_store import HistoryStore
+from ui_windows import HistoryWindow, SettingsWindow
 
 DEFAULT_HOTKEYS = {
     'clipboard_translate': 'f9',
@@ -54,6 +58,12 @@ DEFAULT_AUTO_TRANSLATE = {
     'popup_seconds': 0,
 }
 
+DEFAULT_HISTORY = {
+    'enabled': True,
+    'persist': False,
+    'max_items': 50,
+}
+
 LANG_LABELS = {
     'auto': '自动',
     'zh': '中文',
@@ -68,6 +78,21 @@ LANG_LABELS = {
 
 # 命名互斥量句柄需要保持引用，进程退出前不能被回收
 _SINGLE_INSTANCE_HANDLE = None
+
+
+def validate_hotkeys(clipboard_hotkey, exit_hotkey, mouse_button):
+    """提前校验快捷键，避免保存后热键全部失效。"""
+    for name, value in (('剪贴板翻译', clipboard_hotkey), ('退出程序', exit_hotkey)):
+        if not value:
+            raise ConfigError(f'{name}快捷键不能为空')
+
+        try:
+            keyboard.parse_hotkey(value)
+        except (ValueError, KeyError) as exc:
+            raise ConfigError(f'{name}快捷键格式不正确: {exc}') from exc
+
+    if mouse_button not in ('x', 'x2'):
+        raise ConfigError('鼠标侧键只支持 x 或 x2')
 
 
 class TranslationHotkey:
@@ -86,12 +111,22 @@ class TranslationHotkey:
         self.clipboard_hotkey = self.hotkeys.get('clipboard_translate', 'f9')
         self.selection_mouse_button = self.hotkeys.get('selection_translate_mouse_button', 'x2')
         self.exit_hotkey = self.hotkeys.get('exit', 'ctrl+shift+q')
+
+        try:
+            validate_hotkeys(self.clipboard_hotkey, self.exit_hotkey, self.selection_mouse_button)
+        except ConfigError as e:
+            logging.error("快捷键配置错误: %s", e)
+            self.show_notification("配置错误", str(e))
+            raise SystemExit(1) from e
+
         self.last_trigger_time = 0
         self.cooldown = 0.5  # 防止重复触发，冷却时间0.5秒
         self.stop_event = threading.Event()
         self.ui_queue = queue.Queue()
         self.root = None
         self.current_popup = None
+        self.settings_window = None
+        self.history_window = None
         self.last_auto_clipboard_text = ""
         self.ignored_clipboard_texts = []
         self.clipboard_state_lock = threading.Lock()
@@ -99,6 +134,16 @@ class TranslationHotkey:
         self.auto_translation_lock = threading.Lock()
         self.dpi_awareness_enabled = False
         self.tray_icon = None
+        self.hotkeys_suspended = False
+        self.hotkey_handles = []
+
+        self.history_config = self.load_history_config()
+        self.history = HistoryStore(
+            app_paths.history_path(),
+            enabled=self.history_config.get('enabled', True),
+            persist=self.history_config.get('persist', False),
+            max_items=self.history_config.get('max_items', 50),
+        )
 
     def load_config(self):
         """加载 config.json。"""
@@ -119,6 +164,110 @@ class TranslationHotkey:
         settings = dict(DEFAULT_AUTO_TRANSLATE)
         settings.update(self.config.get('auto_translate', {}))
         return settings
+
+    def load_history_config(self):
+        """加载翻译历史配置。"""
+        settings = dict(DEFAULT_HISTORY)
+        settings.update(self.config.get('history', {}))
+        return settings
+
+    def save_settings(self, updates):
+        """把设置窗口的修改合并进 config.json，并立即生效。"""
+        config = self.load_config()
+        if not isinstance(config, dict):
+            config = {}
+
+        for section, values in updates.items():
+            current = config.get(section)
+            if not isinstance(current, dict):
+                current = {}
+            current.update(values)
+            config[section] = current
+
+        path = app_paths.config_path()
+        tmp_path = path.with_suffix('.json.tmp')
+        tmp_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp_path.replace(path)
+
+        self.apply_config()
+        logging.info("设置已保存并生效")
+
+    def apply_config(self):
+        """重新加载配置、翻译器和快捷键，不重启程序。"""
+        config = self.load_config()
+        if not isinstance(config, dict):
+            config = {}
+
+        # 先更新 self.config，下面的 load_* 都从它读取
+        self.config = config
+        hotkeys = self.load_hotkeys()
+        auto_translate = self.load_auto_translate_config()
+        history_config = self.load_history_config()
+
+        clipboard_hotkey = hotkeys.get('clipboard_translate', 'f9')
+        selection_mouse_button = hotkeys.get('selection_translate_mouse_button', 'x2')
+        exit_hotkey = hotkeys.get('exit', 'ctrl+shift+q')
+        validate_hotkeys(clipboard_hotkey, exit_hotkey, selection_mouse_button)
+
+        translator = BaiduTranslator(str(app_paths.config_path()))
+
+        self.hotkeys = hotkeys
+        self.auto_translate = auto_translate
+        self.history_config = history_config
+        self.translator = translator
+        self.clipboard_hotkey = clipboard_hotkey
+        self.selection_mouse_button = selection_mouse_button
+        self.exit_hotkey = exit_hotkey
+
+        self.history.configure(
+            enabled=history_config.get('enabled', True),
+            persist=history_config.get('persist', False),
+            max_items=history_config.get('max_items', 50),
+        )
+        self.register_hotkeys()
+
+    def register_hotkeys(self):
+        """重新注册全局快捷键；只移除自己的热键，不影响快捷键录制。"""
+        for handle in self.hotkey_handles:
+            try:
+                keyboard.remove_hotkey(handle)
+            except (KeyError, ValueError):
+                pass
+
+        if mouse is not None:
+            mouse.unhook_all()
+
+        self.hotkey_handles = [
+            keyboard.add_hotkey(self.clipboard_hotkey, self.on_clipboard_hotkey),
+            keyboard.add_hotkey(self.exit_hotkey, self.on_exit_hotkey),
+        ]
+
+        if mouse is None:
+            logging.warning("未安装 mouse 库，鼠标侧键功能不可用。请运行 pip install -r requirements.txt")
+        else:
+            mouse.on_button(
+                self.on_selection_button,
+                buttons=(self.selection_mouse_button,),
+                types=('down',),
+            )
+
+    def on_clipboard_hotkey(self):
+        """F9 回调；录制快捷键期间不触发。"""
+        if self.hotkeys_suspended:
+            return
+        self.run_in_background(self.translate_clipboard)
+
+    def on_exit_hotkey(self):
+        """退出快捷键回调；录制期间不触发。"""
+        if self.hotkeys_suspended:
+            return
+        self.stop()
+
+    def on_selection_button(self):
+        """鼠标侧键回调；录制期间不触发。"""
+        if self.hotkeys_suspended:
+            return
+        self.run_in_background(self.translate_selection)
 
     def run_in_background(self, func, *args):
         """把耗时任务放到后台线程，避免阻塞键盘/鼠标钩子。"""
@@ -148,6 +297,7 @@ class TranslationHotkey:
         to_lang=None,
         copy_result=True,
         show_result_notification=True,
+        source_type="剪贴板",
     ):
         """翻译指定文本并把结果写入剪贴板。"""
         if not text.strip():
@@ -181,6 +331,7 @@ class TranslationHotkey:
             # 显示翻译结果
             self.show_notification("翻译完成", f"结果: {translated[:100]}")
 
+        self.history.add(text, translated, source_type)
         return translated
 
     def translate_clipboard(self):
@@ -206,7 +357,7 @@ class TranslationHotkey:
             previous_sequence = self.get_clipboard_sequence()
             keyboard.press_and_release('ctrl+c')
             text = self.wait_for_clipboard_text(previous_sequence)
-            self.translate_text(text, "未检测到可复制的选中文本")
+            self.translate_text(text, "未检测到可复制的选中文本", source_type="选中文本")
 
         except Exception as e:
             self.show_notification("错误", f"复制并翻译失败: {str(e)}")
@@ -250,22 +401,22 @@ class TranslationHotkey:
         self.auto_suspended_until = max(self.auto_suspended_until, time.time() + seconds)
 
     def start_auto_clipboard_monitor(self):
-        """启动后台剪贴板监听。"""
-        if not self.auto_translate.get('enabled', True):
-            logging.info("英文自动弹窗翻译：已关闭")
-            return
-
+        """启动后台剪贴板监听；是否弹窗由配置动态决定。"""
         if tk is None:
             logging.warning("未检测到 tkinter，英文自动弹窗翻译功能不可用。")
             return
 
         monitor = threading.Thread(target=self.clipboard_monitor_loop, daemon=True)
         monitor.start()
-        logging.info(
-            "英文自动弹窗翻译：已开启 (最少 %s 字符 / %s 个英文词)",
-            self.auto_translate['min_length'],
-            self.auto_translate['min_words'],
-        )
+
+        if self.auto_translate.get('enabled', True):
+            logging.info(
+                "英文自动弹窗翻译：已开启 (最少 %s 字符 / %s 个英文词)",
+                self.auto_translate['min_length'],
+                self.auto_translate['min_words'],
+            )
+        else:
+            logging.info("英文自动弹窗翻译：已关闭（可在设置中开启）")
 
     def clipboard_monitor_loop(self):
         """监听剪贴板变化，并处理新复制的英文文本。"""
@@ -291,6 +442,9 @@ class TranslationHotkey:
 
         compact = normalize_text(text)
         if not compact:
+            return
+
+        if not self.auto_translate.get('enabled', True):
             return
 
         if time.time() < self.auto_suspended_until:
@@ -330,6 +484,7 @@ class TranslationHotkey:
                 self.show_notification("自动翻译失败", str(exc)[:150])
                 return
 
+            self.history.add(text, translated, "自动弹窗")
             self.queue_translation_popup(text, translated)
         finally:
             self.auto_translation_lock.release()
@@ -337,11 +492,13 @@ class TranslationHotkey:
     def setup_ui(self):
         """初始化隐藏的 tkinter 根窗口，用于显示翻译弹窗。"""
         if tk is None:
+            logging.warning("tkinter 不可用，设置/历史/弹窗功能将不可用: %s", TK_IMPORT_ERROR)
             return
 
         self.enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.withdraw()
+        self.root.report_callback_exception = self._report_tk_exception
         self.root.after(100, self.process_ui_queue)
 
     def enable_dpi_awareness(self):
@@ -372,11 +529,19 @@ class TranslationHotkey:
                 break
 
             action = item[0]
-            if action == 'popup':
-                _, source_text, translated_text = item
-                self.show_translation_popup(source_text, translated_text)
-            elif action == 'stop':
-                should_stop = True
+            try:
+                if action == 'popup':
+                    _, source_text, translated_text = item
+                    self.show_translation_popup(source_text, translated_text)
+                elif action == 'settings':
+                    first_run = bool(item[1]) if len(item) > 1 else False
+                    self.open_settings(first_run)
+                elif action == 'history':
+                    self.open_history()
+                elif action == 'stop':
+                    should_stop = True
+            except Exception:
+                logging.exception("处理界面任务失败: %s", action)
 
         if should_stop:
             self.destroy_ui()
@@ -385,6 +550,10 @@ class TranslationHotkey:
         if self.root is not None and not self.stop_event.is_set():
             self.root.after(100, self.process_ui_queue)
 
+    def _report_tk_exception(self, exc_type, exc_value, exc_tb):
+        """Tk 回调异常写入日志，避免无控制台时静默失败。"""
+        logging.error("界面回调异常", exc_info=(exc_type, exc_value, exc_tb))
+
     def queue_translation_popup(self, source_text, translated_text):
         """把弹窗任务交给 UI 主线程。"""
         if self.root is None:
@@ -392,6 +561,49 @@ class TranslationHotkey:
             return
 
         self.ui_queue.put(('popup', source_text, translated_text))
+
+    def queue_ui_action(self, action):
+        """从托盘线程安全地把窗口操作交给 UI 主线程。"""
+        if self.root is None:
+            self.show_notification("提示", "当前环境不支持窗口界面")
+            return
+
+        self.ui_queue.put(action)
+
+    def open_settings(self, first_run=False):
+        """打开设置窗口；已经打开时聚焦。"""
+        if self.root is None:
+            return
+
+        try:
+            exists = self.settings_window is not None and self.settings_window.window.winfo_exists()
+        except tk.TclError:
+            exists = False
+
+        if exists:
+            self.settings_window.window.lift()
+            self.settings_window.window.focus_force()
+            return
+
+        self.settings_window = SettingsWindow(self, first_run=first_run)
+
+    def open_history(self):
+        """打开翻译历史窗口；已经打开时刷新并聚焦。"""
+        if self.root is None:
+            return
+
+        try:
+            exists = self.history_window is not None and self.history_window.window.winfo_exists()
+        except tk.TclError:
+            exists = False
+
+        if exists:
+            self.history_window.refresh()
+            self.history_window.window.lift()
+            self.history_window.window.focus_force()
+            return
+
+        self.history_window = HistoryWindow(self)
 
     def draw_rounded_rect(self, canvas, x1, y1, x2, y2, radius, **kwargs):
         """在 Canvas 上绘制圆角矩形。"""
@@ -499,10 +711,16 @@ class TranslationHotkey:
             popup.configure(bg=transparent_color)
 
         work_left, work_top, work_width, work_height = self.get_work_area()
-        width = min(720, max(320, work_width - 32))
-        height = min(520, max(260, work_height - 48))
-        x = max(work_left, work_left + work_width - width - 16)
-        y = max(work_top, work_top + work_height - height - 16)
+        try:
+            scale = max(1.0, popup.winfo_fpixels('1i') / 96.0)
+        except tk.TclError:
+            scale = 1.0
+
+        width = max(int(320 * scale), min(int(720 * scale), work_width - 32))
+        height = max(int(260 * scale), min(int(520 * scale), work_height - 48))
+        margin = int(16 * scale)
+        x = max(work_left, work_left + work_width - width - margin)
+        y = max(work_top, work_top + work_height - height - margin)
         popup.geometry(f"{width}x{height}+{x}+{y}")
 
         canvas = tk.Canvas(
@@ -515,21 +733,39 @@ class TranslationHotkey:
         )
         canvas.pack(fill='both', expand=True)
 
-        self.draw_rounded_rect(canvas, 16, 18, width - 8, height - 8, 10, fill='#cbd5e1', outline='')
-        self.draw_rounded_rect(canvas, 12, 13, width - 12, height - 12, 10, fill='#e2e8f0', outline='')
-        self.draw_rounded_rect(canvas, 10, 8, width - 16, height - 18, 8, fill='#ffffff', outline='#d9e2ef')
+        self.draw_rounded_rect(
+            canvas, 16 * scale, 18 * scale, width - 8 * scale, height - 8 * scale,
+            10 * scale, fill='#cbd5e1', outline=''
+        )
+        self.draw_rounded_rect(
+            canvas, 12 * scale, 13 * scale, width - 12 * scale, height - 12 * scale,
+            10 * scale, fill='#e2e8f0', outline=''
+        )
+        self.draw_rounded_rect(
+            canvas, 10 * scale, 8 * scale, width - 16 * scale, height - 18 * scale,
+            8 * scale, fill='#ffffff', outline='#d9e2ef'
+        )
 
         content = tk.Frame(canvas, bg='#ffffff')
-        canvas.create_window(22, 18, anchor='nw', width=width - 60, height=height - 62, window=content)
+        canvas.create_window(
+            22 * scale, 18 * scale, anchor='nw',
+            width=width - 60 * scale, height=height - 62 * scale, window=content
+        )
 
-        header = tk.Frame(content, bg='#ffffff', height=46)
+        header = tk.Frame(content, bg='#ffffff', height=46 * scale)
         header.pack(fill='x')
         header.pack_propagate(False)
 
-        mark = tk.Canvas(header, width=32, height=32, bg='#ffffff', highlightthickness=0, bd=0)
-        mark.pack(side='left', pady=(3, 0))
-        self.draw_rounded_rect(mark, 1, 1, 31, 31, 8, fill='#eef2ff', outline='#c7d2fe')
-        mark.create_text(16, 16, text='译', fill='#3730a3', font=('Microsoft YaHei UI', 10, 'bold'))
+        mark = tk.Canvas(header, width=32 * scale, height=32 * scale, bg='#ffffff', highlightthickness=0, bd=0)
+        mark.pack(side='left', pady=(3 * scale, 0))
+        self.draw_rounded_rect(
+            mark, scale, scale, 31 * scale, 31 * scale, 8 * scale,
+            fill='#eef2ff', outline='#c7d2fe'
+        )
+        mark.create_text(
+            16 * scale, 16 * scale, text='译', fill='#3730a3',
+            font=('Microsoft YaHei UI', 10, 'bold')
+        )
 
         title_block = tk.Frame(header, bg='#ffffff')
         title_block.pack(side='left', fill='both', expand=True, padx=(9, 0))
@@ -575,7 +811,7 @@ class TranslationHotkey:
         source_preview = source_text[:180] + ('...' if len(source_text) > 180 else '')
         source_card = tk.Frame(content, bg='#f8fafc', highlightbackground='#e2e8f0', highlightthickness=1)
         source_card.pack(fill='x', pady=(6, 10))
-        source_card.configure(height=58)
+        source_card.configure(height=58 * scale)
         source_card.pack_propagate(False)
 
         source_label = tk.Label(
@@ -585,7 +821,7 @@ class TranslationHotkey:
             fg='#64748b',
             justify='left',
             anchor='w',
-            wraplength=max(260, width - 100),
+            wraplength=max(260 * scale, width - 100 * scale),
             font=('Microsoft YaHei UI', 9),
             padx=10,
             pady=8
@@ -760,7 +996,14 @@ class TranslationHotkey:
             return
 
         menu = pystray.Menu(
-            pystray.MenuItem('打开配置文件', lambda icon, item: self.open_config_file(), default=True),
+            pystray.MenuItem(
+                '设置',
+                lambda icon, item: self.queue_ui_action(('settings', False)),
+                default=True,
+            ),
+            pystray.MenuItem('翻译历史', lambda icon, item: self.queue_ui_action(('history',))),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem('打开配置文件', lambda icon, item: self.open_config_file()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem('退出', lambda icon, item: self.stop()),
         )
@@ -786,7 +1029,7 @@ class TranslationHotkey:
         except Exception as e:
             logging.warning("通知显示失败: %s", e)
 
-    def start(self):
+    def start(self, open_settings=False):
         """启动快捷键监听"""
         self.setup_ui()
         self.start_tray()
@@ -806,27 +1049,17 @@ class TranslationHotkey:
             )
 
         # 注册快捷键；回调只负责派发，耗时工作交给后台线程
-        keyboard.add_hotkey(
-            self.clipboard_hotkey,
-            lambda: self.run_in_background(self.translate_clipboard),
-        )
-        keyboard.add_hotkey(self.exit_hotkey, lambda: self.stop())
-
-        if mouse is None:
-            logging.warning("未安装 mouse 库，鼠标侧键功能不可用。请运行 pip install -r requirements.txt")
-        else:
-            mouse.on_button(
-                lambda: self.run_in_background(self.translate_selection),
-                buttons=(self.selection_mouse_button,),
-                types=('down',)
-            )
-
+        self.register_hotkeys()
         self.start_auto_clipboard_monitor()
+
+        if open_settings:
+            self.ui_queue.put(('settings', True))
 
         # 保持程序运行
         if self.root is not None:
             self.root.mainloop()
         else:
+            logging.warning("没有可用的窗口界面，设置窗口无法打开")
             self.stop_event.wait()
 
     def stop(self):
@@ -893,7 +1126,7 @@ def _show_toast(title, message):
 
 
 def ensure_config():
-    """首次运行时从示例生成 config.json，并打开让用户填写密钥。"""
+    """首次运行时从内置示例生成 config.json。"""
     config = app_paths.config_path()
     if config.exists():
         return True
@@ -907,17 +1140,20 @@ def ensure_config():
         return False
 
     logging.info("已生成 config.json: %s", config)
-    _show_toast("首次使用", "已生成 config.json，请填写百度翻译 APP ID 和密钥，保存后重新启动。")
+    _show_toast("首次使用", "已生成 config.json，请在设置窗口填写 APP ID 和密钥。")
+    return True
 
-    try:
-        os.startfile(str(config))
-    except OSError:
-        try:
-            subprocess.Popen(['notepad.exe', str(config)])
-        except OSError as exc:
-            logging.warning("无法打开 config.json: %s", exc)
 
-    return False
+def config_needs_setup(config):
+    """判断配置是否还是模板占位内容。"""
+    baidu = config.get('baidu', {}) if isinstance(config, dict) else {}
+    app_id = str(baidu.get('app_id', '') or '')
+    secret = str(baidu.get('secret_key', '') or '')
+
+    if not app_id or not secret:
+        return True
+
+    return app_id.startswith('你的') or secret.startswith('你的')
 
 
 if __name__ == '__main__':
@@ -928,8 +1164,9 @@ if __name__ == '__main__':
         _show_toast("翻译助手", "程序已经在运行了")
         sys.exit(0)
 
+    config_existed = app_paths.config_path().exists()
     if not ensure_config():
         sys.exit(0)
 
     app = TranslationHotkey()
-    app.start()
+    app.start(open_settings=not config_existed or config_needs_setup(app.config))

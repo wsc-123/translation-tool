@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "QuickTranslationTool"
 APP_TITLE = "翻译助手"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 
 def is_frozen():
@@ -44,19 +44,29 @@ def icon_path():
     return resource_dir() / 'assets' / 'icon.ico'
 
 
-def log_path():
-    """日志写到 LOCALAPPDATA，避免 Program Files 下不可写。"""
+def data_dir():
+    """可写数据目录：打包后用 LOCALAPPDATA，源码运行时用项目目录。"""
     if is_frozen():
-        log_dir = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / APP_NAME
+        path = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / APP_NAME
     else:
-        log_dir = base_dir()
+        path = base_dir()
 
     try:
-        log_dir.mkdir(parents=True, exist_ok=True)
+        path.mkdir(parents=True, exist_ok=True)
     except OSError:
-        return base_dir() / 'app.log'
+        return base_dir()
 
-    return log_dir / 'app.log'
+    return path
+
+
+def log_path():
+    """日志写到可写数据目录，避免 Program Files 下不可写。"""
+    return data_dir() / 'app.log'
+
+
+def history_path():
+    """翻译历史文件；只有开启持久化时才写入。"""
+    return data_dir() / 'history.json'
 
 
 def setup_logging():

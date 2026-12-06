@@ -25,5 +25,10 @@
     "min_letter_ratio": 0.45,
     "poll_interval": 0.3,
     "popup_seconds": 0
+  },
+  "history": {
+    "enabled": true,
+    "persist": false,
+    "max_items": 50
   }
 }

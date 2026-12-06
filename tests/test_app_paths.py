@@ -34,3 +34,4 @@ def test_log_path_uses_localappdata_when_frozen(monkeypatch, tmp_path):
     monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
 
     assert app_paths.log_path() == tmp_path / 'local' / app_paths.APP_NAME / 'app.log'
+    assert app_paths.history_path() == tmp_path / 'local' / app_paths.APP_NAME / 'history.json'
