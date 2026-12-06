@@ -27,7 +27,10 @@ translation-tool/
 ├── config.example.json      # API 配置文件示例
 ├── translator.py            # 百度翻译核心逻辑
 ├── hotkey_listener.py       # 快捷键监听主程序
+├── text_filters.py          # 剪贴板文本过滤规则
 ├── requirements.txt         # Python 依赖包列表
+├── requirements-dev.txt     # 测试依赖
+├── tests/                   # pytest 单元测试
 ├── 启动翻译助手.bat          # Windows 启动脚本
 ├── README.md                # 项目说明文档
 ├── LICENSE                  # 开源许可证
@@ -91,7 +94,11 @@ copy config.example.json config.json
   },
   "translation": {
     "from_lang": "zh",
-    "to_lang": "en"
+    "to_lang": "en",
+    "max_chunk_chars": 1400,
+    "min_interval": 1.1,
+    "timeout": 10,
+    "max_retries": 2
   },
   "hotkeys": {
     "clipboard_translate": "f9",
@@ -102,8 +109,8 @@ copy config.example.json config.json
     "enabled": true,
     "from_lang": "en",
     "to_lang": "zh",
-    "min_length": 3,
-    "min_words": 1,
+    "min_length": 10,
+    "min_words": 2,
     "min_letter_ratio": 0.45,
     "poll_interval": 0.3,
     "popup_seconds": 0
@@ -205,8 +212,8 @@ python hotkey_listener.py
     "enabled": true,
     "from_lang": "en",
     "to_lang": "zh",
-    "min_length": 3,
-    "min_words": 1,
+    "min_length": 10,
+    "min_words": 2,
     "min_letter_ratio": 0.45,
     "poll_interval": 0.3,
     "popup_seconds": 0
@@ -224,10 +231,21 @@ python hotkey_listener.py
 {
   "translation": {
     "from_lang": "zh",
-    "to_lang": "en"
+    "to_lang": "en",
+    "max_chunk_chars": 1400,
+    "min_interval": 1.1,
+    "timeout": 10,
+    "max_retries": 2
   }
 }
 ```
+
+可选的请求参数：
+
+- `max_chunk_chars`：单个请求的最大字符数，默认 `1400`（百度单次上限为 6000 字节，中文按 3 字节算，1400 字符留有余量）
+- `min_interval`：两次请求之间的最小间隔秒数，默认 `1.1`，用于适配标准版 QPS=1
+- `timeout`：单次请求超时秒数，默认 `10`
+- `max_retries`：超时、限流等可恢复错误的重试次数，默认 `2`；签名错误、余额不足等错误不会重试
 
 **常用语言代码：**
 
@@ -254,6 +272,17 @@ winotify       # Windows 通知
 
 ---
 
+## 🧪 运行测试 | Tests
+
+```bash
+py -3 -m pip install -r requirements-dev.txt
+py -3 -m pytest
+```
+
+测试覆盖长文本切分、错误码映射和剪贴板文本过滤规则，不需要网络和百度 API 密钥。
+
+---
+
 ## 💡 开机自启动（可选）| Auto-start
 
 1. 右键 `启动翻译助手.bat` 创建快捷方式
@@ -270,7 +299,10 @@ winotify       # Windows 通知
 - 被翻译的文本会发送到百度翻译 API
 - 支持多行文本翻译
 - 长文本会自动分段请求翻译，耗时会比短文本更久
-- 百度翻译 API 有调用频率限制（标准版 QPS=1）
+- 中文长文本会优先按句号等标点切分，尽量避免切断词语
+- 百度翻译 API 有调用频率限制（标准版 QPS=1），程序会自动排队并控制请求间隔
+- 网络超时、限流等可恢复错误会自动重试；长文本中途失败时会保留已翻好的部分
+- 同一时间只允许运行一个实例，重复启动会提示后退出
 - 英文自动弹窗会排除网址、路径、代码片段和过短文本，减少误触发
 
 ---

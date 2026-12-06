@@ -1,5 +1,5 @@
-requests
-keyboard
-mouse
-pyperclip
-winotify
+requests>=2.28
+keyboard>=0.13.5
+mouse>=0.7.1
+pyperclip>=1.8.2
+winotify>=1.1.0

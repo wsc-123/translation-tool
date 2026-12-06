@@ -1,7 +1,6 @@
 import keyboard
 import json
 import queue
-import re
 import threading
 try:
     import mouse
@@ -25,7 +24,40 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from translator import BaiduTranslator, ConfigError
+from text_filters import is_probably_english_text, normalize_text
+from translator import BaiduTranslator, ConfigError, TranslationError
+
+DEFAULT_HOTKEYS = {
+    'clipboard_translate': 'f9',
+    'selection_translate_mouse_button': 'x2',
+    'exit': 'ctrl+shift+q',
+}
+
+DEFAULT_AUTO_TRANSLATE = {
+    'enabled': True,
+    'from_lang': 'en',
+    'to_lang': 'zh',
+    'min_length': 10,
+    'min_words': 2,
+    'min_letter_ratio': 0.45,
+    'poll_interval': 0.3,
+    'popup_seconds': 0,
+}
+
+LANG_LABELS = {
+    'auto': '自动',
+    'zh': '中文',
+    'en': 'EN',
+    'jp': '日文',
+    'kor': '韩文',
+    'fra': '法语',
+    'de': '德语',
+    'spa': '西班牙语',
+    'ru': '俄语',
+}
+
+# 命名互斥量句柄需要保持引用，进程退出前不能被回收
+_SINGLE_INSTANCE_HANDLE = None
 
 
 class TranslationHotkey:
@@ -68,30 +100,25 @@ class TranslationHotkey:
 
     def load_hotkeys(self):
         """从 config.json 加载快捷键配置。"""
-        defaults = {
-            'clipboard_translate': 'f9',
-            'selection_translate_mouse_button': 'x2',
-            'exit': 'ctrl+shift+q',
-        }
-
-        defaults.update(self.config.get('hotkeys', {}))
-
-        return defaults
+        hotkeys = dict(DEFAULT_HOTKEYS)
+        hotkeys.update(self.config.get('hotkeys', {}))
+        return hotkeys
 
     def load_auto_translate_config(self):
         """加载英文剪贴板自动翻译配置。"""
-        defaults = {
-            'enabled': True,
-            'from_lang': 'en',
-            'to_lang': 'zh',
-            'min_length': 10,
-            'min_words': 2,
-            'min_letter_ratio': 0.45,
-            'poll_interval': 0.3,
-            'popup_seconds': 0,
-        }
-        defaults.update(self.config.get('auto_translate', {}))
-        return defaults
+        settings = dict(DEFAULT_AUTO_TRANSLATE)
+        settings.update(self.config.get('auto_translate', {}))
+        return settings
+
+    def run_in_background(self, func, *args):
+        """把耗时任务放到后台线程，避免阻塞键盘/鼠标钩子。"""
+        def runner():
+            try:
+                func(*args)
+            except Exception as exc:
+                self.show_notification("错误", f"后台任务失败: {exc}")
+
+        threading.Thread(target=runner, daemon=True).start()
 
     def can_trigger(self):
         """检查是否处于冷却时间外。"""
@@ -117,14 +144,22 @@ class TranslationHotkey:
             self.show_notification("提示", empty_message)
             return ""
 
-        # 显示翻译中通知
-        self.show_notification("翻译中...", f"正在翻译: {text[:50]}...")
+        # 只有长文本才提示“翻译中”，避免每次翻译都弹两条通知
+        if len(text) > self.translator.max_chunk_chars:
+            self.show_notification("翻译中...", f"正在翻译: {text[:50]}...")
 
-        # 调用翻译
-        translated = self.translator.translate(text, from_lang=from_lang, to_lang=to_lang)
+        try:
+            translated = self.translator.translate(text, from_lang=from_lang, to_lang=to_lang)
+        except TranslationError as exc:
+            if exc.partial:
+                # 长文本中途失败时保留已经翻好的部分，不白跑一趟
+                if copy_result:
+                    pyperclip.copy(exc.partial)
+                    self.remember_ignored_clipboard_text(exc.partial)
+                self.show_notification("部分翻译完成", f"{exc}，已保留部分译文")
+                return exc.partial
 
-        if translated.startswith(("翻译失败", "翻译出错")):
-            self.show_notification("翻译失败", translated[:100])
+            self.show_notification("翻译失败", str(exc)[:150])
             return ""
 
         if copy_result:
@@ -183,6 +218,7 @@ class TranslationHotkey:
 
     def remember_ignored_clipboard_text(self, text):
         """记录程序自己写入剪贴板的文本，避免被自动翻译监听再次处理。"""
+        text = normalize_text(text)
         if not text:
             return
 
@@ -217,8 +253,8 @@ class TranslationHotkey:
         monitor.start()
         print(
             "英文自动弹窗翻译：已开启 "
-            f"(最少 {self.auto_translate.get('min_length', 3)} 字符 / "
-            f"{self.auto_translate.get('min_words', 1)} 个英文词)"
+            f"(最少 {self.auto_translate['min_length']} 字符 / "
+            f"{self.auto_translate['min_words']} 个英文词)"
         )
 
     def clipboard_monitor_loop(self):
@@ -240,24 +276,31 @@ class TranslationHotkey:
 
     def handle_clipboard_change(self, text):
         """处理剪贴板新文本。"""
-        text = self.normalize_clipboard_text(text)
+        if not isinstance(text, str):
+            return
 
-        if not text:
+        compact = normalize_text(text)
+        if not compact:
             return
 
         if time.time() < self.auto_suspended_until:
             return
 
-        if self.should_ignore_clipboard_text(text):
+        if self.should_ignore_clipboard_text(compact):
             return
 
-        if text == self.last_auto_clipboard_text:
+        if compact == self.last_auto_clipboard_text:
             return
 
-        if not self.is_probably_english_text(text):
+        if not is_probably_english_text(
+            text,
+            min_length=int(self.auto_translate['min_length']),
+            min_words=int(self.auto_translate['min_words']),
+            min_letter_ratio=float(self.auto_translate['min_letter_ratio']),
+        ):
             return
 
-        self.last_auto_clipboard_text = text
+        self.last_auto_clipboard_text = compact
         worker = threading.Thread(target=self.translate_auto_clipboard_text, args=(text,), daemon=True)
         worker.start()
 
@@ -267,94 +310,19 @@ class TranslationHotkey:
             return
 
         try:
-            translated = self.translator.translate(
-                text,
-                from_lang=self.auto_translate.get('from_lang', 'en'),
-                to_lang=self.auto_translate.get('to_lang', 'zh'),
-            )
-
-            if translated.startswith(("翻译失败", "翻译出错")):
-                self.show_notification("自动翻译失败", translated[:100])
+            try:
+                translated = self.translator.translate(
+                    text,
+                    from_lang=self.auto_translate.get('from_lang', 'en'),
+                    to_lang=self.auto_translate.get('to_lang', 'zh'),
+                )
+            except TranslationError as exc:
+                self.show_notification("自动翻译失败", str(exc)[:150])
                 return
 
             self.queue_translation_popup(text, translated)
         finally:
             self.auto_translation_lock.release()
-
-    def normalize_clipboard_text(self, text):
-        """整理剪贴板文本，减少重复空白导致的误判。"""
-        if not isinstance(text, str):
-            return ""
-
-        return re.sub(r'\s+', ' ', text).strip()
-
-    def is_probably_english_text(self, text):
-        """用保守规则判断文本是否适合自动英文翻译。"""
-        min_length = int(self.auto_translate.get('min_length', 10))
-        min_words = int(self.auto_translate.get('min_words', 2))
-        min_letter_ratio = float(self.auto_translate.get('min_letter_ratio', 0.45))
-
-        if len(text) < min_length:
-            return False
-
-        if re.search(r'[\u4e00-\u9fff]', text):
-            return False
-
-        if self.looks_like_url_or_path(text):
-            return False
-
-        if self.looks_like_code(text):
-            return False
-
-        letters = sum(1 for ch in text if ch.isascii() and ch.isalpha())
-        if letters / max(len(text), 1) < min_letter_ratio:
-            return False
-
-        words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text)
-        if len(words) < min_words:
-            return False
-
-        return True
-
-    def looks_like_url_or_path(self, text):
-        """排除网址和常见文件路径。"""
-        if re.match(r'^(https?://|www\.)', text, re.IGNORECASE):
-            return True
-
-        if re.match(r'^[A-Za-z]:[\\/]', text):
-            return True
-
-        if text.startswith(('\\\\', '/')) and ' ' not in text:
-            return True
-
-        slash_count = text.count('/') + text.count('\\')
-        if slash_count >= 2 and ' ' not in text:
-            return True
-
-        return False
-
-    def looks_like_code(self, text):
-        """排除明显像代码的文本。"""
-        code_symbols = sum(1 for ch in text if ch in '{}[]();=<>`|')
-        strong_code_symbols = sum(1 for ch in text if ch in '{}[]=<>`|')
-        if strong_code_symbols >= 3:
-            return True
-
-        code_keywords = r'\b(def|class|import|return|function|const|let|var)\b'
-        if re.search(code_keywords, text) and code_symbols >= 2:
-            return True
-
-        control_keywords = r'\b(if|else|for|while)\b'
-        if re.search(control_keywords, text) and (strong_code_symbols >= 1 or ';' in text):
-            return True
-
-        if ';' in text and re.search(r'[A-Za-z_][A-Za-z0-9_]*\s*=', text):
-            return True
-
-        if '\n' in text and any(line.strip().endswith(('{', ';')) for line in text.splitlines()):
-            return True
-
-        return False
 
     def setup_ui(self):
         """初始化隐藏的 tkinter 根窗口，用于显示翻译弹窗。"""
@@ -447,6 +415,49 @@ class TranslationHotkey:
         if next_alpha < target_alpha:
             popup.after(16, lambda: self.fade_in_popup(popup, target_alpha, next_alpha))
 
+    def language_label(self, code):
+        """把语言代码转成弹窗里显示的名字。"""
+        return LANG_LABELS.get(code, code.upper())
+
+    def get_work_area(self):
+        """返回光标所在显示器的工作区 (left, top, width, height)。"""
+        if os.name == 'nt':
+            try:
+                from ctypes import wintypes
+
+                class RECT(ctypes.Structure):
+                    _fields_ = [
+                        ('left', ctypes.c_long),
+                        ('top', ctypes.c_long),
+                        ('right', ctypes.c_long),
+                        ('bottom', ctypes.c_long),
+                    ]
+
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ('cbSize', ctypes.c_ulong),
+                        ('rcMonitor', RECT),
+                        ('rcWork', RECT),
+                        ('dwFlags', ctypes.c_ulong),
+                    ]
+
+                point = wintypes.POINT()
+                user32 = ctypes.windll.user32
+                user32.GetCursorPos(ctypes.byref(point))
+                monitor = user32.MonitorFromPoint(point, 2)  # MONITOR_DEFAULTTONEAREST
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                    rect = info.rcWork
+                    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+            except Exception:
+                pass
+
+        if self.root is not None:
+            return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+        return 0, 0, 1280, 800
+
     def show_translation_popup(self, source_text, translated_text):
         """显示英文自动翻译结果小窗口。"""
         if self.root is None:
@@ -477,12 +488,11 @@ class TranslationHotkey:
             transparent_color = '#e5e7eb'
             popup.configure(bg=transparent_color)
 
-        width = 720
-        height = 520
-        screen_width = popup.winfo_screenwidth()
-        screen_height = popup.winfo_screenheight()
-        x = max(screen_width - width - 32, 0)
-        y = max(screen_height - height - 80, 0)
+        work_left, work_top, work_width, work_height = self.get_work_area()
+        width = min(720, max(320, work_width - 32))
+        height = min(520, max(260, work_height - 48))
+        x = max(work_left, work_left + work_width - width - 16)
+        y = max(work_top, work_top + work_height - height - 16)
         popup.geometry(f"{width}x{height}+{x}+{y}")
 
         canvas = tk.Canvas(
@@ -524,9 +534,11 @@ class TranslationHotkey:
         )
         title.pack(fill='x')
 
+        from_lang = self.auto_translate.get('from_lang', 'en')
+        to_lang = self.auto_translate.get('to_lang', 'zh')
         meta = tk.Label(
             title_block,
-            text="EN -> 中文",
+            text=f"{self.language_label(from_lang)} -> {self.language_label(to_lang)}",
             bg='#ffffff',
             fg='#6b7280',
             font=('Microsoft YaHei UI', 8),
@@ -563,7 +575,7 @@ class TranslationHotkey:
             fg='#64748b',
             justify='left',
             anchor='w',
-            wraplength=620,
+            wraplength=max(260, width - 100),
             font=('Microsoft YaHei UI', 9),
             padx=10,
             pady=8
@@ -686,7 +698,15 @@ class TranslationHotkey:
             drag_widget.bind('<ButtonPress-1>', start_move)
             drag_widget.bind('<B1-Motion>', move_popup)
 
+        # 弹窗默认不抢焦点，点击之后再接管键盘，Esc 才能生效
+        popup.bind('<Button-1>', lambda event: popup.focus_force())
         popup.bind('<Escape>', lambda event: popup.destroy())
+
+        def on_destroy(event):
+            if event.widget is popup:
+                self.current_popup = None
+
+        popup.bind('<Destroy>', on_destroy)
 
         popup_seconds = int(self.auto_translate.get('popup_seconds', 0))
         if popup_seconds > 0:
@@ -730,15 +750,18 @@ class TranslationHotkey:
         print("4. 翻译结果自动复制到剪贴板")
         print(f"\n按 {self.exit_hotkey.upper()} 退出程序\n")
 
-        # 注册快捷键
-        keyboard.add_hotkey(self.clipboard_hotkey, self.translate_clipboard)
+        # 注册快捷键；回调只负责派发，耗时工作交给后台线程
+        keyboard.add_hotkey(
+            self.clipboard_hotkey,
+            lambda: self.run_in_background(self.translate_clipboard),
+        )
         keyboard.add_hotkey(self.exit_hotkey, lambda: self.stop())
 
         if mouse is None:
             print("未安装 mouse 库，鼠标侧键功能不可用。请运行 pip install -r requirements.txt")
         else:
             mouse.on_button(
-                self.translate_selection,
+                lambda: self.run_in_background(self.translate_selection),
                 buttons=(self.selection_mouse_button,),
                 types=('down',)
             )
@@ -749,7 +772,7 @@ class TranslationHotkey:
         if self.root is not None:
             self.root.mainloop()
         else:
-            keyboard.wait()
+            self.stop_event.wait()
 
     def stop(self):
         """停止程序"""
@@ -764,10 +787,49 @@ class TranslationHotkey:
 
         if self.root is not None:
             self.ui_queue.put(('stop',))
-        else:
-            os._exit(0)
+
+
+def acquire_single_instance():
+    """用命名互斥量保证同一时间只运行一个实例。"""
+    global _SINGLE_INSTANCE_HANDLE
+
+    if os.name != 'nt':
+        return True
+
+    try:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        handle = kernel32.CreateMutexW(None, False, 'Local\\QuickTranslationTool')
+        if not handle:
+            return True
+
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+
+        _SINGLE_INSTANCE_HANDLE = handle
+        return True
+    except Exception:
+        # 拿不到互斥量时不阻止程序启动
+        return True
 
 
 if __name__ == '__main__':
+    if not acquire_single_instance():
+        print("翻译助手已在运行，无需重复启动。")
+        try:
+            Notification(
+                app_id="翻译助手",
+                title="翻译助手",
+                msg="程序已经在运行了",
+                duration="short"
+            ).show()
+        except Exception:
+            pass
+        sys.exit(0)
+
     app = TranslationHotkey()
     app.start()
