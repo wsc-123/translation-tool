@@ -19,7 +19,6 @@ A Windows desktop translation tool based on Baidu Translate API, supporting glob
 - 🎛️ **设置面板**：改密钥、语言、快捷键、阈值，保存即生效，无需重启
 - 🕘 **翻译历史**：最近 50 条原文/译文，双击复制；可选保存到本地
 - 📦 **便携 exe**：单个 `TranslationTool.exe`，无需安装 Python
-- 🔒 **配置安全**：本地配置文件不会上传到 GitHub
 
 ---
 
@@ -374,7 +373,7 @@ py -3 -m PyInstaller --noconfirm --clean build.spec
 - 需要先创建本地 `config.json` 并填写百度翻译 API 密钥
 - 打包版首次运行会自动生成 `config.json` 并打开设置窗口；源码版需要手动复制模板
 - 打包版的配置放在 exe 旁边，日志写到 `%LOCALAPPDATA%\QuickTranslationTool\app.log`
-- `config.json` 已被 `.gitignore` 忽略，请不要上传到 GitHub
+- API 密钥只保存在本地 `config.json`（已加入 `.gitignore`），请勿分享或提交到公开仓库
 - 确保网络连接正常（需访问百度翻译 API）
 - 被翻译的文本会发送到百度翻译 API
 - 支持多行文本翻译
