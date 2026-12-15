@@ -10,7 +10,7 @@ from pathlib import Path
 
 APP_NAME = "QuickTranslationTool"
 APP_TITLE = "翻译助手"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 
 
 def is_frozen():

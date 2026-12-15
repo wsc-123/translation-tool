@@ -88,9 +88,13 @@ def test_app_starts_in_degraded_mode_without_provider(monkeypatch, tmp_path):
 
     assert app.translator is None
     assert app.updates == h.DEFAULT_UPDATES
+    assert app.translation_enabled is False
 
     notices = []
     app.show_notification = lambda title, message, launch=None: notices.append(title)
+    assert app.translate_text('hello') == ''
+    assert notices == []
+    app.translation_enabled = True
     assert app.translate_text('hello') == ''
     assert notices == ['未配置翻译服务']
     app.auto_jobs.shutdown()

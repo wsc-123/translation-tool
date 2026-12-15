@@ -3,7 +3,7 @@
 ; 注意：未做代码签名，首次运行可能触发 SmartScreen 提示。
 
 #define MyAppName "一键翻译助手"
-#define MyAppVersion "1.6.0"
+#define MyAppVersion "1.7.0"
 #define MyAppPublisher "wsc-123"
 #define MyAppExeName "TranslationTool.exe"
 

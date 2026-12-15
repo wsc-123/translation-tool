@@ -44,11 +44,11 @@ def widgets(parent):
 def test_settings_first_run_opens_services(app):
     settings = ui_windows.SettingsWindow(app, first_run=True)
     settings.window.attributes('-alpha', 0)
-    app.root.update_idletasks()
+    app.root.update()
     assert settings.page_frames['service'].winfo_ismapped()
     for key in settings.page_frames:
         settings._show_page(key)
-        app.root.update_idletasks()
+        app.root.update()
         assert settings.page_frames[key].winfo_ismapped()
 
 
@@ -124,4 +124,25 @@ def test_edit_secondary_service_without_switching_primary(app):
     assert settings._current_provider() == 'baidu'
     assert settings.provider_frames['deepl'].winfo_manager() == 'pack'
     assert not settings.provider_frames['baidu'].winfo_manager()
-    assert not settings.fallback_checks['baidu'].winfo_manager()
+    assert not settings.fallback_rows['baidu'].winfo_manager()
+
+
+def test_fallback_service_has_config_entry(app):
+    settings = ui_windows.SettingsWindow(app)
+    settings.window.attributes('-alpha', 0)
+    app.root.update()
+
+    row = settings.fallback_rows['deepl']
+    assert row.winfo_manager() == 'pack'
+    configured = []
+    settings.provider_frames['deepl'].winfo_children()  # 表单已构建
+    settings.fallback_buttons['deepl'].invoke()
+    assert settings.edit_var.get() == 'DeepL'
+    assert settings.fallback_vars['deepl'].get()
+    assert settings.provider_frames['deepl'].winfo_manager() == 'pack'
+    configured.append(settings.edit_var.get())
+    assert configured == ['DeepL']
+    assert settings.fallback_status['deepl']['text'] == '缺少密钥'
+    settings.deepl_key_var.set('sk-test')
+    settings._refresh_fallback_status()
+    assert settings.fallback_status['deepl']['text'] == '已配置'

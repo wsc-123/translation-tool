@@ -32,6 +32,7 @@ DEFAULT_HOTKEYS = {
     'clipboard_translate': 'f9',
     'selection_translate': 'ctrl+alt+t',
     'selection_translate_mouse_button': 'x2',
+    'toggle_translation': 'ctrl+alt+d',
     'toggle_auto_translate': 'ctrl+alt+p',
     'screenshot_translate': 'ctrl+alt+o',
     'exit': 'ctrl+shift+q',
@@ -60,6 +61,8 @@ DEFAULT_PRIVACY = {
 
 DEFAULT_BEHAVIOR = {
     'restore_clipboard_after_selection': False,
+    # 启动时先暂停所有翻译，用户按需开启，避免开机后误触发热键或误翻剪贴板。
+    'start_paused': True,
 }
 
 DEFAULT_UPDATES = {
@@ -314,6 +317,12 @@ def _provider_configured(provider, providers):
                     and not secret_id.startswith('你的'))
 
     return False
+
+
+def provider_configured(config, provider):
+    """判断某个翻译服务的必填项是否已填好（不计占位符）。"""
+    config = normalize_config(config)
+    return _provider_configured(str(provider or ''), config.get('providers', {}))
 
 
 def config_needs_setup(config):

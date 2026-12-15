@@ -14,6 +14,7 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(h.app_paths, 'history_path', lambda: tmp_path / 'history.json')
     monkeypatch.setattr(h.privacy, 'should_skip_for_privacy', lambda _: (False, ''))
     app = h.TranslationHotkey()
+    app.translation_enabled = True
     app.root = Mock()
     app.show_translation_popup = Mock()
     app.show_notification = Mock()

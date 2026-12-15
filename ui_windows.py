@@ -14,6 +14,7 @@ import pyperclip
 import app_paths
 import config_utils
 import speech
+from hotkey_utils import validate_hotkeys
 from secret_store import unprotect_config
 from translator import ConfigError, TranslationError, create_translator
 from ui_kit import (
@@ -155,6 +156,8 @@ class SettingsWindow:
             self.window.iconbitmap(str(app_paths.icon_path()))
         except tk.TclError:
             pass
+        # 先隐藏再布局，避免窗口在定位前于屏幕左上角闪一下
+        self.window.withdraw()
 
         self.code_by_label = dict(LANG_OPTIONS)
         self.label_by_code = {code: label for label, code in LANG_OPTIONS}
@@ -180,7 +183,10 @@ class SettingsWindow:
         self.window.minsize(min(width, int(760 * scale)), min(height, 540))
         x = left + max(0, (work_width - width) // 2)
         y = top + max(0, (work_height - height) // 2)
+        # 先摆好位置再显示，窗口不会先在左上角出现
         self.window.geometry(f'{width}x{height}+{x}+{y}')
+        self.window.deiconify()
+        self.window.lift()
 
     def _display_lang(self, code):
         code = str(code or '')
@@ -271,6 +277,9 @@ class SettingsWindow:
         self.toggle_auto_hotkey_var = tk.StringVar(
             value=str(hotkeys.get('toggle_auto_translate', 'ctrl+alt+p'))
         )
+        self.toggle_translation_hotkey_var = tk.StringVar(
+            value=str(hotkeys.get('toggle_translation', 'ctrl+alt+d'))
+        )
         self.screenshot_hotkey_var = tk.StringVar(
             value=str(hotkeys.get('screenshot_translate', 'ctrl+alt+o'))
         )
@@ -280,6 +289,9 @@ class SettingsWindow:
         )
 
         self.auto_enabled_var = tk.BooleanVar(value=bool(auto.get('enabled', True)))
+        self.start_paused_var = tk.BooleanVar(
+            value=bool(behavior.get('start_paused', True))
+        )
         self.auto_from_var = tk.StringVar(value=self._display_lang(auto.get('from_lang', 'en')))
         self.auto_to_var = tk.StringVar(value=self._display_lang(auto.get('to_lang', 'zh')))
         self.min_length_var = tk.StringVar(value=str(auto.get('min_length', 10)))
@@ -410,7 +422,7 @@ class SettingsWindow:
     def _field(self, parent, text, var, secret=False):
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill='x', pady=6)
-        label(row, text, INK, width=13).pack(side='left')
+        label(row, text, INK, width=16).pack(side='left')
         edge = tk.Frame(row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         edge.pack(side='left', fill='x', expand=True)
         entry = tk.Entry(edge, textvariable=var, bg=CARD, fg=TEXT, font=(FONT, 10),
@@ -465,6 +477,16 @@ class SettingsWindow:
         update()
 
     def _page_basic(self, parent):
+        self._section(parent, '翻译功能')
+        row = self._row(parent, '当前状态')
+        self.state_button = button(row, '开启翻译', self._toggle_translation, 'play',
+                                   kind='tint', size=15)
+        self.state_button.pack(side='right')
+        self.state_label = label(row, '', MUTED)
+        self.state_label.pack(side='right', padx=(0, 10))
+        self._switch(parent, '启动时先暂停翻译', self.start_paused_var)
+        self.hint_label = label(parent, '', MUTED, 9, justify='left')
+        self.hint_label.pack(fill='x', pady=(2, 10))
         self._section(parent, '语言')
         self._switch(parent, '智能判断中英文方向', self.auto_direction_var)
         self._language_pair(parent, self.from_var, self.to_var)
@@ -474,6 +496,31 @@ class SettingsWindow:
         self._switch(parent, '复制英文时自动翻译', self.auto_enabled_var)
         self._section(parent, '更新')
         self._switch(parent, '启动时检查新版本', self.update_check_var)
+        self.start_paused_var.trace_add('write', lambda *_: self._refresh_state_labels())
+        self._refresh_state_labels()
+
+    def _toggle_translation(self):
+        """在设置窗口里切换翻译总开关。"""
+        self.app.toggle_translation()
+        self._refresh_state_labels()
+
+    def _refresh_state_labels(self):
+        """同步显示当前翻译功能状态与快捷键提示。"""
+        enabled = bool(getattr(self.app, 'translation_enabled', True))
+        hotkey = str(getattr(self.app, 'toggle_translation_hotkey', '') or '').upper()
+        if enabled:
+            self.state_label.config(text='已开启', fg=SUCCESS)
+            self.state_button.config(text='暂停翻译',
+                                     image=icon(self.state_button, 'square', ACCENT_DARK, 16))
+        else:
+            self.state_label.config(text='已暂停', fg=DANGER)
+            self.state_button.config(text='开启翻译',
+                                     image=icon(self.state_button, 'play', ACCENT_DARK, 16))
+
+        tip = f'快捷键 {hotkey} 随时开启或暂停。' if hotkey else ''
+        note = '当前设置在下次启动时生效：启动后先暂停，需手动恢复。' \
+            if self.start_paused_var.get() else '当前设置在下次启动时生效：启动后可直接使用翻译。'
+        self.hint_label.config(text=f'{tip}\n{note}' if tip else note)
 
     def _page_service(self, parent):
         self._section(parent, '主服务')
@@ -501,14 +548,55 @@ class SettingsWindow:
         self.fallback_container = tk.Frame(parent, bg=CARD)
         self.fallback_container.pack(fill='x')
         self.fallback_checks = {}
+        self.fallback_status = {}
+        self.fallback_buttons = {}
+        self.fallback_rows = {}
         for key, title in PROVIDER_LABELS.items():
-            self.fallback_checks[key] = tk.Checkbutton(
-                self.fallback_container, text=title, variable=self.fallback_vars[key],
+            row = tk.Frame(self.fallback_container, bg=CARD)
+            check = tk.Checkbutton(
+                row, text=title, variable=self.fallback_vars[key],
                 font=(FONT, 10), fg=INK, bg=CARD, activebackground=CARD, anchor='w',
-                selectcolor=CARD, cursor='hand2', bd=0)
+                selectcolor=CARD, cursor='hand2', bd=0, width=14, padx=0,
+                command=self._on_fallback_toggle)
+            check.pack(side='left')
+            status = label(row, '', MUTED, 9)
+            status.pack(side='left', padx=(6, 8))
+            configure = button(row, '配置', lambda k=key: self._edit_fallback(k),
+                               'settings-2', kind='flat', size=14)
+            configure.pack(side='right')
+            self.fallback_checks[key] = check
+            self.fallback_status[key] = status
+            self.fallback_buttons[key] = configure
+            self.fallback_rows[key] = row
         self._on_provider_change()
-        label(parent, '启用备用服务后，主服务失败时原文会发送给备用服务。', MUTED, 9,
+        label(parent, '勾选备用服务后，主服务失败时原文会发送给它们；'
+                      '点「配置」填写对应服务的密钥。', MUTED, 9,
               wraplength=430, justify='left').pack(fill='x', pady=10)
+
+    def _on_fallback_toggle(self):
+        """勾选备用服务后刷新配置状态提示。"""
+        self._refresh_fallback_status()
+
+    def _edit_fallback(self, key):
+        """跳到指定备用服务的配置表单。"""
+        self.fallback_vars[key].set(True)
+        self.edit_var.set(PROVIDER_LABELS[key])
+        self._edit_provider()
+        self._refresh_fallback_status()
+
+    def _refresh_fallback_status(self):
+        """显示每个备用服务是否已填好必填项。"""
+        base = config_utils.normalize_config({'providers': self._provider_values()})
+        current = self._current_provider()
+        for key, status in self.fallback_status.items():
+            if key == current:
+                status.config(text='主服务', fg=MUTED)
+            elif config_utils.provider_configured(base, key):
+                status.config(text='已配置', fg=SUCCESS)
+            elif self.fallback_vars[key].get():
+                status.config(text='缺少密钥', fg=DANGER)
+            else:
+                status.config(text='未配置', fg=MUTED)
 
     def _build_provider_frames(self):
         specs = {
@@ -558,17 +646,18 @@ class SettingsWindow:
     def _reset_test(self, *_):
         self.test_status.config(text='')
         self.test_revision = getattr(self, 'test_revision', 0) + 1
+        if getattr(self, 'fallback_status', None):
+            self._refresh_fallback_status()
 
     def _on_provider_change(self, event=None):
         current = self._current_provider()
         self.edit_var.set(self.provider_var.get())
         self._edit_provider()
-        i = 0
-        for key, check in self.fallback_checks.items():
-            check.grid_forget()
+        for key, row in self.fallback_rows.items():
+            row.pack_forget()
             if key != current:
-                check.grid(row=i // 3, column=i % 3, sticky='w', padx=(0, 12), pady=3)
-                i += 1
+                row.pack(fill='x', pady=1)
+        self._refresh_fallback_status()
 
     def _edit_provider(self, event=None):
         self._reset_test()
@@ -577,6 +666,8 @@ class SettingsWindow:
                 frame.pack(fill='x')
             else:
                 frame.pack_forget()
+        if getattr(self, 'fallback_status', None):
+            self._refresh_fallback_status()
 
     def _page_hotkeys(self, parent):
         self._section(parent, '键盘')
@@ -584,7 +675,8 @@ class SettingsWindow:
             ('剪贴板翻译', self.clipboard_hotkey_var),
             ('选中翻译', self.selection_hotkey_var),
             ('截图翻译', self.screenshot_hotkey_var),
-            ('暂停或恢复', self.toggle_auto_hotkey_var),
+            ('开启或暂停翻译', self.toggle_translation_hotkey_var),
+            ('暂停或恢复自动翻译', self.toggle_auto_hotkey_var),
             ('退出程序', self.exit_hotkey_var),
         ]:
             row = tk.Frame(parent, bg=CARD)
@@ -880,6 +972,21 @@ class SettingsWindow:
             return
 
         try:
+            validate_hotkeys(
+                clipboard_hotkey,
+                exit_hotkey,
+                self.mouse_button_var.get(),
+                selection_hotkey=self.selection_hotkey_var.get().strip(),
+                toggle_hotkey=self.toggle_auto_hotkey_var.get().strip(),
+                screenshot_hotkey=self.screenshot_hotkey_var.get().strip(),
+                toggle_translation_hotkey=self.toggle_translation_hotkey_var.get().strip(),
+            )
+        except ConfigError as exc:
+            self._show_page('hotkeys')
+            messagebox.showerror('无法保存', str(exc), parent=self.window)
+            return
+
+        try:
             min_length = max(1, int(self.min_length_var.get()))
             min_words = max(1, int(self.min_words_var.get()))
             popup_seconds = max(0, int(self.popup_seconds_var.get()))
@@ -910,6 +1017,7 @@ class SettingsWindow:
                 'clipboard_translate': clipboard_hotkey,
                 'selection_translate': self.selection_hotkey_var.get().strip(),
                 'selection_translate_mouse_button': self.mouse_button_var.get(),
+                'toggle_translation': self.toggle_translation_hotkey_var.get().strip(),
                 'toggle_auto_translate': self.toggle_auto_hotkey_var.get().strip(),
                 'screenshot_translate': self.screenshot_hotkey_var.get().strip(),
                 'exit': exit_hotkey,
@@ -936,6 +1044,7 @@ class SettingsWindow:
                 'restore_clipboard_after_selection': bool(
                     self.restore_clipboard_var.get()
                 ),
+                'start_paused': bool(self.start_paused_var.get()),
             },
             'updates': {
                 'check_on_startup': bool(self.update_check_var.get()),
@@ -992,6 +1101,8 @@ class HistoryWindow:
             self.window.iconbitmap(str(app_paths.icon_path()))
         except tk.TclError:
             pass
+        # 先隐藏再布局，避免窗口在定位前于屏幕左上角闪一下
+        self.window.withdraw()
 
         self.status_var = tk.StringVar(value='')
         self.search_var = tk.StringVar(value='')
@@ -1010,7 +1121,10 @@ class HistoryWindow:
         self.window.minsize(min(width, int(680 * scale)), min(height, 440))
         x = left + (work_width - width) // 2
         y = top + (work_height - height) // 2
+        # 先摆好位置再显示，窗口不会先在左上角出现
         self.window.geometry(f'{width}x{height}+{x}+{y}')
+        self.window.deiconify()
+        self.window.lift()
 
     def _build(self):
         win = self.window

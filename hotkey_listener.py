@@ -38,6 +38,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import app_paths
 import config_utils
+import hotkey_utils
 import ocr
 import privacy
 import screenshot
@@ -64,43 +65,16 @@ _SINGLE_INSTANCE_HANDLE = None
 
 
 def validate_hotkeys(clipboard_hotkey, exit_hotkey, mouse_button,
-                     selection_hotkey=None, toggle_hotkey=None, screenshot_hotkey=None):
-    """提前校验快捷键，避免保存后热键全部失效。"""
-    required = (
-        ('剪贴板翻译', clipboard_hotkey),
-        ('退出程序', exit_hotkey),
+                     selection_hotkey=None, toggle_hotkey=None, screenshot_hotkey=None,
+                     toggle_translation_hotkey=None):
+    """兼容旧调用的转发，实际校验放在 hotkey_utils。"""
+    return hotkey_utils.validate_hotkeys(
+        clipboard_hotkey, exit_hotkey, mouse_button,
+        selection_hotkey=selection_hotkey,
+        toggle_hotkey=toggle_hotkey,
+        screenshot_hotkey=screenshot_hotkey,
+        toggle_translation_hotkey=toggle_translation_hotkey,
     )
-    optional = (
-        ('选中翻译', selection_hotkey),
-        ('暂停自动翻译', toggle_hotkey),
-        ('截图翻译', screenshot_hotkey),
-    )
-
-    parsed = {}
-    for name, value in required:
-        if not value:
-            raise ConfigError(f'{name}快捷键不能为空')
-        try:
-            parsed[name] = keyboard.parse_hotkey(value)
-        except (ValueError, KeyError) as exc:
-            raise ConfigError(f'{name}快捷键格式不正确: {exc}') from exc
-
-    for name, value in optional:
-        if not value:
-            continue
-        try:
-            parsed[name] = keyboard.parse_hotkey(value)
-        except (ValueError, KeyError) as exc:
-            raise ConfigError(f'{name}快捷键格式不正确: {exc}') from exc
-
-    duplicated = {}
-    for name, combination in parsed.items():
-        if combination in duplicated:
-            raise ConfigError(f'{duplicated[combination]}和{name}快捷键不能相同')
-        duplicated[combination] = name
-
-    if mouse_button not in ('x', 'x2'):
-        raise ConfigError('鼠标侧键只支持 x 或 x2')
 
 
 class TranslationHotkey:
@@ -125,9 +99,13 @@ class TranslationHotkey:
         self.clipboard_hotkey = self.hotkeys.get('clipboard_translate', 'f9')
         self.selection_hotkey = self.hotkeys.get('selection_translate', 'ctrl+alt+t')
         self.selection_mouse_button = self.hotkeys.get('selection_translate_mouse_button', 'x2')
+        self.toggle_translation_hotkey = self.hotkeys.get('toggle_translation', 'ctrl+alt+d')
         self.toggle_auto_hotkey = self.hotkeys.get('toggle_auto_translate', 'ctrl+alt+p')
         self.screenshot_hotkey = self.hotkeys.get('screenshot_translate', 'ctrl+alt+o')
         self.exit_hotkey = self.hotkeys.get('exit', 'ctrl+shift+q')
+
+        # 翻译总开关：暂停时所有翻译触发方式都不响应，直到用户重新开启
+        self.translation_enabled = not bool(self.behavior.get('start_paused', True))
 
         try:
             validate_hotkeys(
@@ -137,6 +115,7 @@ class TranslationHotkey:
                 selection_hotkey=self.selection_hotkey,
                 toggle_hotkey=self.toggle_auto_hotkey,
                 screenshot_hotkey=self.screenshot_hotkey,
+                toggle_translation_hotkey=self.toggle_translation_hotkey,
             )
         except ConfigError as e:
             logging.error("快捷键配置错误: %s", e)
@@ -236,6 +215,7 @@ class TranslationHotkey:
             selection_hotkey=hotkeys.get('selection_translate', ''),
             toggle_hotkey=hotkeys.get('toggle_auto_translate', ''),
             screenshot_hotkey=hotkeys.get('screenshot_translate', ''),
+            toggle_translation_hotkey=hotkeys.get('toggle_translation', ''),
         )
 
         # 先用候选配置构造翻译器，密钥/服务配置有问题时不会碰旧配置。
@@ -281,6 +261,7 @@ class TranslationHotkey:
         self.clipboard_hotkey = hotkeys.get('clipboard_translate', 'f9')
         self.selection_hotkey = hotkeys.get('selection_translate', 'ctrl+alt+t')
         self.selection_mouse_button = hotkeys.get('selection_translate_mouse_button', 'x2')
+        self.toggle_translation_hotkey = hotkeys.get('toggle_translation', 'ctrl+alt+d')
         self.toggle_auto_hotkey = hotkeys.get('toggle_auto_translate', 'ctrl+alt+p')
         self.screenshot_hotkey = hotkeys.get('screenshot_translate', 'ctrl+alt+o')
         self.exit_hotkey = hotkeys.get('exit', 'ctrl+shift+q')
@@ -295,6 +276,7 @@ class TranslationHotkey:
                 self.tray_icon.update_menu()
             except Exception:
                 logging.exception("更新托盘菜单失败")
+        self.refresh_tray_title()
         logging.info("设置已保存并生效")
 
     def apply_config(self):
@@ -317,6 +299,7 @@ class TranslationHotkey:
         clipboard_hotkey = hotkeys.get('clipboard_translate', 'f9')
         selection_hotkey = hotkeys.get('selection_translate', 'ctrl+alt+t')
         selection_mouse_button = hotkeys.get('selection_translate_mouse_button', 'x2')
+        toggle_translation_hotkey = hotkeys.get('toggle_translation', 'ctrl+alt+d')
         toggle_auto_hotkey = hotkeys.get('toggle_auto_translate', 'ctrl+alt+p')
         screenshot_hotkey = hotkeys.get('screenshot_translate', 'ctrl+alt+o')
         exit_hotkey = hotkeys.get('exit', 'ctrl+shift+q')
@@ -327,6 +310,7 @@ class TranslationHotkey:
             selection_hotkey=selection_hotkey,
             toggle_hotkey=toggle_auto_hotkey,
             screenshot_hotkey=screenshot_hotkey,
+            toggle_translation_hotkey=toggle_translation_hotkey,
         )
 
         translator = None
@@ -348,6 +332,7 @@ class TranslationHotkey:
         self.clipboard_hotkey = clipboard_hotkey
         self.selection_hotkey = selection_hotkey
         self.selection_mouse_button = selection_mouse_button
+        self.toggle_translation_hotkey = toggle_translation_hotkey
         self.toggle_auto_hotkey = toggle_auto_hotkey
         self.screenshot_hotkey = screenshot_hotkey
         self.exit_hotkey = exit_hotkey
@@ -364,6 +349,7 @@ class TranslationHotkey:
             'clipboard_translate': getattr(self, 'clipboard_hotkey', 'f9'),
             'selection_translate': getattr(self, 'selection_hotkey', 'ctrl+alt+t'),
             'selection_translate_mouse_button': getattr(self, 'selection_mouse_button', 'x2'),
+            'toggle_translation': getattr(self, 'toggle_translation_hotkey', 'ctrl+alt+d'),
             'toggle_auto_translate': getattr(self, 'toggle_auto_hotkey', 'ctrl+alt+p'),
             'screenshot_translate': getattr(self, 'screenshot_hotkey', 'ctrl+alt+o'),
             'exit': getattr(self, 'exit_hotkey', 'ctrl+shift+q'),
@@ -383,6 +369,14 @@ class TranslationHotkey:
             if selection_hotkey:
                 handles.append(
                     keyboard.add_hotkey(selection_hotkey, self.on_selection_hotkey)
+                )
+
+            toggle_translation = hotkeys.get('toggle_translation', '')
+            if toggle_translation:
+                handles.append(
+                    keyboard.add_hotkey(
+                        toggle_translation, self.on_toggle_translation_hotkey
+                    )
                 )
 
             toggle_hotkey = hotkeys.get('toggle_auto_translate', '')
@@ -470,13 +464,25 @@ class TranslationHotkey:
         """F9 回调；录制快捷键期间不触发。"""
         if self.hotkeys_suspended:
             return
+        if not self.translation_enabled:
+            self.show_paused_hint()
+            return
         self.run_in_background(self.translate_clipboard)
 
     def on_selection_hotkey(self):
         """键盘选中翻译回调。"""
         if self.hotkeys_suspended:
             return
+        if not self.translation_enabled:
+            self.show_paused_hint()
+            return
         self.run_in_background(self.translate_selection)
+
+    def on_toggle_translation_hotkey(self):
+        """翻译总开关回调。"""
+        if self.hotkeys_suspended:
+            return
+        self.toggle_translation()
 
     def on_toggle_auto_hotkey(self):
         """暂停/恢复自动翻译回调。"""
@@ -487,6 +493,9 @@ class TranslationHotkey:
     def on_screenshot_hotkey(self):
         """截图翻译回调；实际选区交给 Tk 主线程执行。"""
         if self.hotkeys_suspended:
+            return
+        if not self.translation_enabled:
+            self.show_paused_hint()
             return
         self.queue_ui_action(('screenshot',))
 
@@ -500,7 +509,34 @@ class TranslationHotkey:
         """鼠标侧键回调；录制期间不触发。"""
         if self.hotkeys_suspended:
             return
+        if not self.translation_enabled:
+            self.show_paused_hint()
+            return
         self.run_in_background(self.translate_selection)
+
+    def show_paused_hint(self):
+        """翻译处于暂停状态时提示如何开启。"""
+        hotkey = (self.toggle_translation_hotkey or '').upper()
+        message = f"按 {hotkey} 或点击托盘图标开启" if hotkey else "点击托盘图标开启"
+        self.show_notification("翻译功能已暂停", message)
+
+    def toggle_translation(self):
+        """运行时切换翻译总开关（不写配置）。
+
+        暂停时手动、划词、截图与自动翻译全部不响应，仍然保留退出与设置入口。
+        """
+        self.translation_enabled = not self.translation_enabled
+        if not self.translation_enabled:
+            self._cancel_auto()
+        enabled = self.translation_enabled
+        logging.info("翻译功能已%s", "开启" if enabled else "暂停")
+        self.show_notification(
+            "翻译功能",
+            "已开启：快捷键与自动翻译恢复工作" if enabled
+            else "已暂停：快捷键与自动翻译暂不响应",
+        )
+        self.update_tray_menu()
+        self.refresh_tray_title()
 
     def toggle_auto_translate(self):
         """运行时切换自动翻译开关（不写配置）。"""
@@ -513,11 +549,32 @@ class TranslationHotkey:
             "自动翻译",
             "已开启：复制英文将自动翻译" if enabled else "已暂停：不再自动翻译剪贴板英文",
         )
-        if self.tray_icon is not None:
-            try:
-                self.tray_icon.update_menu()
-            except Exception:
-                logging.exception("更新托盘菜单失败")
+        self.update_tray_menu()
+
+    def tray_title(self):
+        """托盘图标标题；暂停时明确标出状态。"""
+        hotkey = self.clipboard_hotkey.upper()
+        if not self.translation_enabled:
+            return f'{app_paths.APP_TITLE} - 已暂停'
+        return f'{app_paths.APP_TITLE} - {hotkey} 翻译'
+
+    def refresh_tray_title(self):
+        """把托盘标题恢复成当前状态。"""
+        if self.tray_icon is None:
+            return
+        try:
+            self.tray_icon.title = self.tray_title()
+        except Exception:
+            logging.exception("更新托盘标题失败")
+
+    def update_tray_menu(self):
+        """刷新托盘菜单的勾选状态。"""
+        if self.tray_icon is None:
+            return
+        try:
+            self.tray_icon.update_menu()
+        except Exception:
+            logging.exception("更新托盘菜单失败")
 
     def run_in_background(self, func, *args):
         """把耗时任务交给单线程执行器，避免阻塞键盘/鼠标钩子。"""
@@ -557,6 +614,9 @@ class TranslationHotkey:
         popup_title="翻译结果",
     ):
         """翻译指定文本并把结果写入剪贴板/弹窗。"""
+        if not self.translation_enabled:
+            return ""
+
         if not text.strip():
             self.show_notification("提示", empty_message)
             return ""
@@ -612,13 +672,7 @@ class TranslationHotkey:
             self.show_notification("翻译失败", str(exc)[:150])
             return ""
         finally:
-            if self.tray_icon is not None:
-                try:
-                    self.tray_icon.title = (
-                        f"{app_paths.APP_TITLE} - {self.clipboard_hotkey.upper()} 翻译"
-                    )
-                except Exception:
-                    pass
+            self.refresh_tray_title()
 
         if copy_result:
             # 将翻译结果写入剪贴板
@@ -871,6 +925,9 @@ class TranslationHotkey:
             return
 
         compact = normalize_text(text)
+        if not self.translation_enabled:
+            return
+
         if not self.auto_translate.get('enabled', True):
             return
 
@@ -911,7 +968,8 @@ class TranslationHotkey:
         """自动把英文剪贴板内容翻译成中文并弹窗。"""
         translator = self.translator
         settings = self.auto_translate
-        if translator is None or cancelled.is_set() or not settings.get('enabled', True):
+        if (translator is None or cancelled.is_set() or not settings.get('enabled', True)
+                or not self.translation_enabled):
             return
         source = settings.get('from_lang', 'en')
         target = settings.get('to_lang', 'zh')
@@ -989,7 +1047,10 @@ class TranslationHotkey:
                 elif action == 'history':
                     self.open_history()
                 elif action == 'screenshot':
-                    self.start_screenshot_selection()
+                    if self.translation_enabled:
+                        self.start_screenshot_selection()
+                    else:
+                        self.show_paused_hint()
                 elif action == 'alternatives':
                     self.apply_alternatives(item[1])
                 elif action == 'stop':
@@ -1175,6 +1236,13 @@ class TranslationHotkey:
             except OSError as exc:
                 logging.warning("无法打开 config.json: %s", exc)
 
+    def handle_screenshot_menu(self):
+        """托盘截图入口：暂停时给出提示，否则交给 UI 主线程。"""
+        if not self.translation_enabled:
+            self.show_paused_hint()
+            return
+        self.queue_ui_action(('screenshot',))
+
     def start_tray(self):
         """启动托盘图标；缺少 pystray/Pillow 时静默跳过。"""
         if pystray is None or Image is None:
@@ -1198,9 +1266,14 @@ class TranslationHotkey:
             pystray.MenuItem(
                 f'截图翻译 ({self.screenshot_hotkey.upper()})'
                 if self.screenshot_hotkey else '截图翻译',
-                lambda icon, item: self.queue_ui_action(('screenshot',)),
+                lambda icon, item: self.handle_screenshot_menu(),
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                '翻译功能',
+                lambda icon, item: self.toggle_translation(),
+                checked=lambda item: self.translation_enabled,
+            ),
             pystray.MenuItem(
                 '英文自动翻译',
                 lambda icon, item: self.toggle_auto_translate(),
@@ -1216,7 +1289,7 @@ class TranslationHotkey:
         self.tray_icon = pystray.Icon(
             'translation-tool',
             image,
-            f'{app_paths.APP_TITLE} - {self.clipboard_hotkey.upper()} 翻译',
+            self.tray_title(),
             menu,
         )
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
@@ -1277,19 +1350,30 @@ class TranslationHotkey:
         if self.translator is None:
             logging.warning("当前没有可用翻译服务，请先在设置中完成配置")
         logging.info("使用方法：")
+        if self.translation_enabled:
+            logging.info("翻译功能：已开启")
+        else:
+            logging.info(
+                "翻译功能：已暂停（启动默认暂停），按 %s 开启",
+                self.toggle_translation_hotkey.upper(),
+            )
         logging.info("1. 复制文本，按 %s 翻译剪贴板", self.clipboard_hotkey.upper())
         logging.info("2. 选中文本，按 %s 或鼠标侧键复制并翻译", self.selection_hotkey.upper())
         logging.info("3. 复制英文文本时自动弹窗翻译")
         logging.info("4. 按 %s 框选截图并 OCR 翻译", self.screenshot_hotkey.upper())
         logging.info("5. 翻译结果自动复制到剪贴板")
+        logging.info("按 %s 开启或暂停翻译", self.toggle_translation_hotkey.upper())
         logging.info("按 %s 暂停/恢复自动翻译", self.toggle_auto_hotkey.upper())
         logging.info("按 %s 退出程序", self.exit_hotkey.upper())
 
         if app_paths.is_frozen():
-            self.show_notification(
-                "翻译助手已启动",
-                f"{self.clipboard_hotkey.upper()} 翻译剪贴板，{self.exit_hotkey.upper()} 退出",
-            )
+            if self.translation_enabled:
+                message = (f"{self.clipboard_hotkey.upper()} 翻译剪贴板，"
+                           f"{self.exit_hotkey.upper()} 退出")
+            else:
+                message = (f"已暂停，按 {self.toggle_translation_hotkey.upper()} "
+                           f"开启翻译功能")
+            self.show_notification("翻译助手已启动", message)
 
         # 注册快捷键；回调只负责派发，耗时工作交给后台线程
         try:

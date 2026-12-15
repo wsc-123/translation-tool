@@ -54,6 +54,7 @@
     "clipboard_translate": "f9",
     "selection_translate": "ctrl+alt+t",
     "selection_translate_mouse_button": "x2",
+    "toggle_translation": "ctrl+alt+d",
     "toggle_auto_translate": "ctrl+alt+p",
     "screenshot_translate": "ctrl+alt+o",
     "exit": "ctrl+shift+q"
@@ -91,7 +92,8 @@
     ]
   },
   "behavior": {
-    "restore_clipboard_after_selection": false
+    "restore_clipboard_after_selection": false,
+    "start_paused": true
   },
   "updates": {
     "check_on_startup": false
