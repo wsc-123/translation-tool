@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 
@@ -35,3 +36,29 @@ def test_log_path_uses_localappdata_when_frozen(monkeypatch, tmp_path):
 
     assert app_paths.log_path() == tmp_path / 'local' / app_paths.APP_NAME / 'app.log'
     assert app_paths.history_path() == tmp_path / 'local' / app_paths.APP_NAME / 'history.json'
+
+
+def test_failed_screenshot_directory_never_cleans_data(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_paths, 'data_dir', lambda: tmp_path)
+    for name in ['tmp', 'history.json', 'config.json', 'screenshot-12.png']:
+        (tmp_path / name).write_text('keep')
+    app_paths.cleanup_temp_files(0)
+    assert len(list(tmp_path.iterdir())) == 4
+
+
+def test_cleanup_only_expired_screenshots(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_paths, 'data_dir', lambda: tmp_path)
+    directory = app_paths.temp_dir()
+    for name in ['screenshot-123.png', 'screenshot-draft.png', 'notes.txt', 'other.png']:
+        path = directory / name
+        path.touch()
+        os.utime(path, (100, 100))
+    fresh = directory / 'screenshot-456.png'
+    fresh.touch()
+    app_paths.cleanup_temp_files()
+    assert not (directory / 'screenshot-123.png').exists()
+    assert fresh.exists()
+    app_paths.cleanup_temp_files(0)
+    assert sorted(p.name for p in directory.iterdir()) == [
+        'notes.txt', 'other.png', 'screenshot-draft.png'
+    ]

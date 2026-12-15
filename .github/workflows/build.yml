@@ -31,6 +31,11 @@ jobs:
       - name: Build exe
         run: python -m PyInstaller --noconfirm --clean build.spec
 
+      - name: Verify packaged Tk and resources
+        run: |
+          $app = Start-Process -FilePath dist/TranslationTool.exe -ArgumentList '--self-test' -WindowStyle Hidden -Wait -PassThru
+          exit $app.ExitCode
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -46,4 +51,4 @@ jobs:
           gh release create "${{ github.ref_name }}"
           dist/TranslationTool.exe
           --title "${{ github.ref_name }}"
-          --notes "Windows 便携版：下载 TranslationTool.exe，放到任意目录运行即可。首次运行会自动生成 config.json，填写百度翻译密钥后重新启动。"
+          --notes "Windows 便携版：下载 TranslationTool.exe，放到任意目录运行即可。首次运行会自动生成 config.json，在设置里选择百度/DeepL/OpenAI/Ollama 并填写密钥。"

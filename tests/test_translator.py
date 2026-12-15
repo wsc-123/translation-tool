@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from translator import BaiduTranslator, ERROR_HINTS, RateLimiter, TranslationError
+from translator import ERROR_HINTS, BaiduTranslator, RateLimiter, TranslationError
 
 
 def test_split_text_keeps_short_text_intact():
@@ -113,6 +113,8 @@ class FakeResponse:
 
 
 def make_translator():
+    from translator import HTTP_SESSION
+
     translator = object.__new__(BaiduTranslator)
     translator.app_id = "app-id"
     translator.secret_key = "secret-key"
@@ -121,6 +123,7 @@ def make_translator():
     translator.max_retries = 2
     translator.retry_backoff = 0
     translator.rate_limiter = RateLimiter(0)
+    translator.session = HTTP_SESSION
     return translator
 
 
@@ -135,7 +138,7 @@ def test_translate_chunk_retries_rate_limited_error(monkeypatch):
         calls.append(data)
         return responses.pop(0)
 
-    monkeypatch.setattr("translator.requests.post", fake_post)
+    monkeypatch.setattr("translator.HTTP_SESSION.post", fake_post)
 
     translator = make_translator()
     assert translator.translate_chunk("hello", "en", "zh") == "你好"
@@ -149,7 +152,7 @@ def test_translate_chunk_does_not_retry_signature_error(monkeypatch):
         calls.append(data)
         return FakeResponse({"error_code": "54001", "error_msg": "sign error"})
 
-    monkeypatch.setattr("translator.requests.post", fake_post)
+    monkeypatch.setattr("translator.HTTP_SESSION.post", fake_post)
 
     translator = make_translator()
     with pytest.raises(TranslationError) as excinfo:

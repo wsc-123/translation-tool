@@ -16,6 +16,21 @@ def normalize_text(text):
     return re.sub(r'\s+', ' ', text).strip()
 
 
+def contains_cjk(text):
+    """文本里是否包含常用中日韩汉字。"""
+    return isinstance(text, str) and bool(CJK_RE.search(text))
+
+
+def detect_direction(text, cjk_target='en', other_target='zh'):
+    """根据文本是否含中文自动决定翻译方向。
+
+    非中文文本把源语言交给服务自动识别，避免日语、韩语等被误当成英文。
+    """
+    if contains_cjk(text):
+        return 'zh', cjk_target
+    return 'auto', other_target
+
+
 def is_probably_english_text(text, min_length=10, min_words=2, min_letter_ratio=0.45):
     """用保守规则判断文本是否适合自动英文翻译。"""
     if not isinstance(text, str):

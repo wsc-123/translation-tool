@@ -1,0 +1,34 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["dist", "build"]
+
+[tool.ruff.lint]
+# 语法错误、未定义名称/未使用导入、导入排序和常见 bugbear 规则。
+select = ["E9", "F", "I", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+files = [
+    "app_paths.py",
+    "auto_translation.py",
+    "config_utils.py",
+    "history_store.py",
+    "ocr.py",
+    "privacy.py",
+    "screenshot.py",
+    "secret_store.py",
+    "speech.py",
+    "text_filters.py",
+    "translator.py",
+    "update_checker.py",
+]
+ignore_missing_imports = true
+allow_untyped_defs = true
+check_untyped_defs = true
+warn_unused_ignores = true
+exclude = ["ui_windows.py", "hotkey_listener.py", "tests/"]

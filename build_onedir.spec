@@ -1,0 +1,70 @@
+# -*- mode: python ; coding: utf-8 -*-
+
+a = Analysis(
+    ['hotkey_listener.py'],
+    pathex=[],
+    binaries=[],
+    datas=[
+        ('config.example.json', '.'),
+        ('assets/icon.ico', 'assets'),
+        ('assets/lucide.png', 'assets'),
+        ('assets/lucide-LICENSE.txt', 'assets'),
+        ('tools/ocr_windows.ps1', 'tools'),
+    ],
+    hiddenimports=['pystray._win32', 'win32com.client', 'pythoncom', 'pywintypes'],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        'numpy',
+        'pandas',
+        'matplotlib',
+        'scipy',
+        'PyQt5',
+        'PyQt6',
+        'PySide2',
+        'PySide6',
+        'wx',
+        'IPython',
+        'pytest',
+        'notebook',
+        'setuptools',
+        'pip',
+        'distutils',
+        'tkinter.test',
+        'test',
+        'pydoc_data',
+    ],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='TranslationTool',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon='assets/icon.ico',
+    version='version_info.txt',
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name='TranslationTool',
+)

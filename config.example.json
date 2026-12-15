@@ -1,19 +1,61 @@
 {
+  "schema_version": 2,
   "baidu": {
     "app_id": "你的百度翻译APP_ID",
     "secret_key": "你的百度翻译密钥"
   },
   "translation": {
+    "provider": "baidu",
+    "fallback": [],
     "from_lang": "zh",
     "to_lang": "en",
+    "auto_direction": true,
+    "show_popup": true,
     "max_chunk_chars": 1400,
     "min_interval": 1.1,
     "timeout": 10,
-    "max_retries": 2
+    "max_retries": 2,
+    "retry_backoff": 1.5
+  },
+  "providers": {
+    "baidu": {
+      "app_id": "你的百度翻译APP_ID",
+      "secret_key": "你的百度翻译密钥"
+    },
+    "deepl": {
+      "api_key": "",
+      "endpoint": "https://api-free.deepl.com/v2/translate"
+    },
+    "openai": {
+      "api_key": "",
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini"
+    },
+    "ollama": {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:7b"
+    },
+    "google": {
+      "api_key": "",
+      "endpoint": "https://translation.googleapis.com/language/translate/v2"
+    },
+    "azure": {
+      "api_key": "",
+      "region": "",
+      "endpoint": "https://api.cognitive.microsofttranslator.com"
+    },
+    "tencent": {
+      "secret_id": "",
+      "secret_key": "",
+      "region": "ap-guangzhou"
+    }
   },
   "hotkeys": {
     "clipboard_translate": "f9",
+    "selection_translate": "ctrl+alt+t",
     "selection_translate_mouse_button": "x2",
+    "toggle_auto_translate": "ctrl+alt+p",
+    "screenshot_translate": "ctrl+alt+o",
     "exit": "ctrl+shift+q"
   },
   "auto_translate": {
@@ -30,5 +72,35 @@
     "enabled": true,
     "persist": false,
     "max_items": 50
+  },
+  "privacy": {
+    "excluded_processes": [
+      "keepass.exe",
+      "keepassxc.exe",
+      "1password.exe",
+      "1password7.exe",
+      "bitwarden.exe",
+      "lastpass.exe",
+      "dashlane.exe",
+      "enpass.exe",
+      "keeper.exe",
+      "roboform.exe",
+      "nordpass.exe",
+      "protonpass.exe",
+      "*bank*.exe"
+    ]
+  },
+  "behavior": {
+    "restore_clipboard_after_selection": false
+  },
+  "updates": {
+    "check_on_startup": false
+  },
+  "ocr": {
+    "language": ""
+  },
+  "speech": {
+    "rate": 0,
+    "volume": 100
   }
 }

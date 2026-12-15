@@ -7,8 +7,11 @@ a = Analysis(
     datas=[
         ('config.example.json', '.'),
         ('assets/icon.ico', 'assets'),
+        ('assets/lucide.png', 'assets'),
+        ('assets/lucide-LICENSE.txt', 'assets'),
+        ('tools/ocr_windows.ps1', 'tools'),
     ],
-    hiddenimports=['pystray._win32'],
+    hiddenimports=['pystray._win32', 'win32com.client', 'pythoncom', 'pywintypes'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -1,25 +1,50 @@
-"""设置窗口和翻译历史窗口。"""
+"""设置窗口、翻译历史窗口与关于页。"""
 
 import logging
+import os
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+import webbrowser
+from tkinter import filedialog, messagebox, ttk
 
 import keyboard
 import pyperclip
 
 import app_paths
-from translator import BaiduTranslator, ConfigError, TranslationError
+import config_utils
+import speech
+from secret_store import unprotect_config
+from translator import ConfigError, TranslationError, create_translator
+from ui_kit import (
+    ACCENT,
+    ACCENT_DARK,
+    ACCENT_SOFT,
+    BG,
+    BORDER,
+    CARD,
+    DANGER,
+    FONT,
+    HOVER,
+    INK,
+    MUTED,
+    SUCCESS,
+    TEXT,
+    button,
+    icon,
+    label,
+    line,
+    px,
+    reader,
+    set_text,
+    toggle,
+)
+from ui_kit import (
+    scale as ui_scale,
+)
 
-BG = '#f8fafc'
-CARD = '#ffffff'
-TEXT = '#0f172a'
-MUTED = '#64748b'
-ACCENT = '#2563eb'
-ACCENT_DARK = '#1d4ed8'
-BORDER = '#e2e8f0'
-FONT = 'Microsoft YaHei UI'
+NAV_ICONS = dict(basic='sliders-horizontal', service='cloud', hotkeys='keyboard',
+                 auto='clipboard-list', extensions='scan-text', history='clock-3', about='info')
 
 LANG_OPTIONS = [
     ('中文', 'zh'),
@@ -33,15 +58,81 @@ LANG_OPTIONS = [
     ('自动', 'auto'),
 ]
 
+OCR_LANGUAGES = [
+    ('自动（跟随系统）', ''),
+    ('中文', 'zh'),
+    ('英文', 'en'),
+    ('日文', 'jp'),
+    ('韩文', 'kor'),
+]
+
 MOUSE_BUTTONS = ['x2', 'x']
 
+PROVIDER_LABELS = {
+    'baidu': '百度翻译',
+    'deepl': 'DeepL',
+    'openai': 'OpenAI',
+    'ollama': 'Ollama（本地）',
+    'google': 'Google 翻译',
+    'azure': 'Azure 翻译',
+    'tencent': '腾讯翻译',
+}
+LABEL_TO_PROVIDER = {label: key for key, label in PROVIDER_LABELS.items()}
 
-def ui_scale(widget):
-    """按系统 DPI 返回缩放系数（96 DPI 为 1.0）。"""
-    try:
-        return max(1.0, widget.winfo_fpixels('1i') / 96.0)
-    except tk.TclError:
-        return 1.0
+NAV_ITEMS = [
+    ('basic', '基础设置'),
+    ('service', '翻译服务'),
+    ('hotkeys', '快捷键'),
+    ('auto', '自动弹窗'),
+    ('extensions', '扩展功能'),
+    ('history', '历史记录'),
+    ('about', '关于'),
+]
+
+
+class ScrollableFrame(tk.Frame):
+    """带竖向滚动的容器，inner 用于放页面内容。"""
+
+    def __init__(self, parent, bg=BG):
+        super().__init__(parent, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self.scrollbar = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=CARD, padx=24, pady=18)
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side='left', fill='both', expand=True)
+
+        self.inner.bind('<Configure>', self._on_inner_configure)
+        self.canvas.bind('<Configure>', self._on_canvas_configure)
+        self.canvas.bind('<MouseWheel>', self._on_wheel)
+
+    def _on_inner_configure(self, event):
+        self.canvas.configure(scrollregion=self.canvas.bbox('all'))
+        self._scrollbar()
+
+    def _scrollbar(self):
+        if self.inner.winfo_reqheight() > self.canvas.winfo_height():
+            self.scrollbar.pack(side='right', fill='y', before=self.canvas)
+        else:
+            self.scrollbar.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _on_canvas_configure(self, event):
+        self.canvas.itemconfigure(self._window, width=event.width)
+        self._scrollbar()
+
+    def _on_wheel(self, event):
+        if self.inner.winfo_reqheight() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(int(-event.delta / 120), 'units')
+        return 'break'
+
+    def bind_wheel_children(self, widget=None):
+        """把滚轮事件绑到所有子控件，避免指针在输入框上时无法滚动。"""
+        widget = widget or self.inner
+        widget.bind('<MouseWheel>', self._on_wheel, add='+')
+        for child in widget.winfo_children():
+            self.bind_wheel_children(child)
 
 
 class SettingsWindow:
@@ -57,25 +148,36 @@ class SettingsWindow:
         self.window = tk.Toplevel(app.root)
         self.window.title('翻译助手 - 设置')
         self.window.configure(bg=BG)
-        self.window.resizable(False, False)
+        self.window.resizable(True, True)
+        self.window.minsize(760, 540)
         self.window.protocol('WM_DELETE_WINDOW', self.close)
+        try:
+            self.window.iconbitmap(str(app_paths.icon_path()))
+        except tk.TclError:
+            pass
 
         self.code_by_label = dict(LANG_OPTIONS)
         self.label_by_code = {code: label for label, code in LANG_OPTIONS}
+        self.ocr_code_by_label = dict(OCR_LANGUAGES)
+        self.ocr_label_by_code = {code: label for label, code in OCR_LANGUAGES}
+
+        self.page_frames = {}
+        self.page_scrolls = {}
+        self.nav_buttons = {}
 
         self._build()
+        self._show_page('service' if first_run else 'basic')
         self._fit_window()
         self.window.after(120, self._poll)
 
     def _fit_window(self):
-        """按内容大小和当前 DPI 调整窗口，避免高缩放下内容被裁掉。"""
+        """按内容和当前 DPI 调整窗口，并限制在工作区内。"""
         self.window.update_idletasks()
-        required_width = self.window.winfo_reqwidth()
-        required_height = self.window.winfo_reqheight()
         left, top, work_width, work_height = self.app.get_work_area()
-
-        width = min(max(required_width, 540), work_width - 40)
-        height = min(max(required_height, 480), work_height - 60)
+        scale = ui_scale(self.window)
+        width = min(int(900 * scale), max(1, work_width - 40))
+        height = min(int(680 * scale), max(1, work_height - 40))
+        self.window.minsize(min(width, int(760 * scale)), min(height, 540))
         x = left + max(0, (work_width - width) // 2)
         y = top + max(0, (work_height - height) // 2)
         self.window.geometry(f'{width}x{height}+{x}+{y}')
@@ -85,429 +187,586 @@ class SettingsWindow:
         if code in self.label_by_code:
             return self.label_by_code[code]
 
-        # 兼容百度支持但列表里没有的语言代码
         self.code_by_label[code] = code
         return code
 
+    def _display_ocr_lang(self, code):
+        code = str(code or '')
+        if code in self.ocr_label_by_code:
+            return self.ocr_label_by_code[code]
+
+        self.ocr_code_by_label[code] = code
+        return code
+
     def _build(self):
-        config = self.app.load_config()
-        baidu = config.get('baidu', {})
+        config = config_utils.normalize_config(self.app.load_config())
+        self.unavailable_secrets = set()
+        display = unprotect_config(config, self.unavailable_secrets)
+        self.config = config
+
+        providers = display.get('providers', {})
+        baidu = providers.get('baidu', {})
+        deepl = providers.get('deepl', {})
+        openai = providers.get('openai', {})
+        ollama = providers.get('ollama', {})
+        google = providers.get('google', {})
+        azure = providers.get('azure', {})
+        tencent = providers.get('tencent', {})
         translation = config.get('translation', {})
         hotkeys = config.get('hotkeys', {})
         auto = config.get('auto_translate', {})
         history = config.get('history', {})
+        privacy = config.get('privacy', {})
+        behavior = config.get('behavior', {})
+        updates = config.get('updates', {})
+        ocr_config = config.get('ocr', {})
+        speech_config = config.get('speech', {})
 
-        self.app_id_var = tk.StringVar(value=str(baidu.get('app_id', '')))
-        self.secret_var = tk.StringVar(value=str(baidu.get('secret_key', '')))
-        self.show_secret = tk.BooleanVar(value=False)
+        self.provider_var = tk.StringVar(
+            value=PROVIDER_LABELS.get(translation.get('provider', 'baidu'), '百度翻译')
+        )
+        fallback = translation.get('fallback') or []
+        self.fallback_vars = {
+            key: tk.BooleanVar(value=key in fallback)
+            for key in PROVIDER_LABELS
+        }
+
+        self.baidu_app_id_var = tk.StringVar(value=str(baidu.get('app_id', '')))
+        self.baidu_secret_var = tk.StringVar(value=str(baidu.get('secret_key', '')))
+        self.deepl_key_var = tk.StringVar(value=str(deepl.get('api_key', '')))
+        self.deepl_endpoint_var = tk.StringVar(value=str(deepl.get('endpoint', '')))
+        self.openai_key_var = tk.StringVar(value=str(openai.get('api_key', '')))
+        self.openai_base_url_var = tk.StringVar(value=str(openai.get('base_url', '')))
+        self.openai_model_var = tk.StringVar(value=str(openai.get('model', '')))
+        self.ollama_base_url_var = tk.StringVar(value=str(ollama.get('base_url', '')))
+        self.ollama_model_var = tk.StringVar(value=str(ollama.get('model', '')))
+        self.google_key_var = tk.StringVar(value=str(google.get('api_key', '')))
+        self.google_endpoint_var = tk.StringVar(value=str(google.get('endpoint', '')))
+        self.azure_key_var = tk.StringVar(value=str(azure.get('api_key', '')))
+        self.azure_region_var = tk.StringVar(value=str(azure.get('region', '')))
+        self.azure_endpoint_var = tk.StringVar(value=str(azure.get('endpoint', '')))
+        self.tencent_id_var = tk.StringVar(value=str(tencent.get('secret_id', '')))
+        self.tencent_key_var = tk.StringVar(value=str(tencent.get('secret_key', '')))
+        self.tencent_region_var = tk.StringVar(value=str(tencent.get('region', 'ap-guangzhou')))
+
         self.from_var = tk.StringVar(value=self._display_lang(translation.get('from_lang', 'zh')))
         self.to_var = tk.StringVar(value=self._display_lang(translation.get('to_lang', 'en')))
+        self.auto_direction_var = tk.BooleanVar(
+            value=bool(translation.get('auto_direction', True))
+        )
+        self.show_popup_var = tk.BooleanVar(
+            value=bool(translation.get('show_popup', True))
+        )
+        self.restore_clipboard_var = tk.BooleanVar(
+            value=bool(behavior.get('restore_clipboard_after_selection', False))
+        )
+        self.update_check_var = tk.BooleanVar(
+            value=bool(updates.get('check_on_startup', False))
+        )
+
         self.clipboard_hotkey_var = tk.StringVar(value=str(hotkeys.get('clipboard_translate', 'f9')))
+        self.selection_hotkey_var = tk.StringVar(
+            value=str(hotkeys.get('selection_translate', 'ctrl+alt+t'))
+        )
+        self.toggle_auto_hotkey_var = tk.StringVar(
+            value=str(hotkeys.get('toggle_auto_translate', 'ctrl+alt+p'))
+        )
+        self.screenshot_hotkey_var = tk.StringVar(
+            value=str(hotkeys.get('screenshot_translate', 'ctrl+alt+o'))
+        )
         self.exit_hotkey_var = tk.StringVar(value=str(hotkeys.get('exit', 'ctrl+shift+q')))
         self.mouse_button_var = tk.StringVar(
             value=str(hotkeys.get('selection_translate_mouse_button', 'x2'))
         )
 
         self.auto_enabled_var = tk.BooleanVar(value=bool(auto.get('enabled', True)))
+        self.auto_from_var = tk.StringVar(value=self._display_lang(auto.get('from_lang', 'en')))
+        self.auto_to_var = tk.StringVar(value=self._display_lang(auto.get('to_lang', 'zh')))
         self.min_length_var = tk.StringVar(value=str(auto.get('min_length', 10)))
         self.min_words_var = tk.StringVar(value=str(auto.get('min_words', 2)))
         self.popup_seconds_var = tk.StringVar(value=str(auto.get('popup_seconds', 0)))
+        self.excluded_var = tk.StringVar(
+            value=', '.join(privacy.get('excluded_processes', []))
+        )
 
         self.history_enabled_var = tk.BooleanVar(value=bool(history.get('enabled', True)))
         self.history_persist_var = tk.BooleanVar(value=bool(history.get('persist', False)))
         self.max_items_var = tk.StringVar(value=str(history.get('max_items', 50)))
 
-        if self.first_run:
-            banner = tk.Frame(self.window, bg=ACCENT)
-            banner.pack(fill='x')
-            tk.Label(
-                banner,
-                text='首次使用：填入百度翻译 APP ID 和密钥，保存后即可开始。',
-                bg=ACCENT,
-                fg='#ffffff',
-                font=(FONT, 9),
-                anchor='w',
-                justify='left',
-                wraplength=int(520 * ui_scale(self.window)),
-                padx=18,
-                pady=10,
-            ).pack(fill='x')
-
-        notebook = ttk.Notebook(self.window)
-        notebook.pack(fill='both', expand=True, padx=16, pady=(12, 0))
-
-        basic = tk.Frame(notebook, bg=CARD, padx=22, pady=14)
-        auto_tab = tk.Frame(notebook, bg=CARD, padx=22, pady=14)
-        history_tab = tk.Frame(notebook, bg=CARD, padx=22, pady=14)
-        notebook.add(basic, text='基础设置')
-        notebook.add(auto_tab, text='自动弹窗')
-        notebook.add(history_tab, text='历史记录')
-
-        self._build_basic_tab(basic)
-        self._build_automation_tab(auto_tab)
-        self._build_history_tab(history_tab)
-
-        buttons = tk.Frame(self.window, bg=BG)
-        buttons.pack(fill='x', padx=16, pady=14)
-
-        tk.Button(
-            buttons,
-            text='取消',
-            command=self.close,
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            activeforeground=TEXT,
-            relief='flat',
-            bd=0,
-            padx=18,
-            pady=8,
-            font=(FONT, 9),
-            cursor='hand2',
-        ).pack(side='right')
-
-        tk.Button(
-            buttons,
-            text='保存并生效',
-            command=self.save,
-            bg=ACCENT,
-            fg='#ffffff',
-            activebackground=ACCENT_DARK,
-            activeforeground='#ffffff',
-            relief='flat',
-            bd=0,
-            padx=20,
-            pady=8,
-            font=(FONT, 9, 'bold'),
-            cursor='hand2',
-        ).pack(side='right', padx=(0, 10))
-
-    def _section_title(self, parent, text, row):
-        tk.Label(
-            parent,
-            text=text,
-            bg=CARD,
-            fg=TEXT,
-            font=(FONT, 10, 'bold'),
-        ).grid(row=row, column=0, columnspan=3, sticky='w', pady=(10, 4))
-
-    def _separator(self, parent, row):
-        tk.Frame(parent, height=1, bg=BORDER).grid(
-            row=row, column=0, columnspan=3, sticky='ew', pady=(12, 0)
+        self.ocr_language_var = tk.StringVar(
+            value=self._display_ocr_lang(ocr_config.get('language', ''))
         )
+        self.speech_rate_var = tk.StringVar(value=str(speech_config.get('rate', 0)))
+        self.speech_volume_var = tk.StringVar(value=str(speech_config.get('volume', 100)))
 
-    def _entry(self, parent, textvariable, row, column=1, show=''):
-        entry = tk.Entry(
-            parent,
-            textvariable=textvariable,
-            show=show,
-            bg='#ffffff',
-            fg=TEXT,
-            relief='flat',
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            insertbackground=ACCENT,
-            font=(FONT, 9),
-        )
-        entry.grid(row=row, column=column, sticky='ew', padx=(10, 6), pady=3, ipady=5)
+        self._layout()
+
+    def _layout(self):
+        self.status_var = tk.StringVar(value='部分密钥无法解密，留空将保留原密文'
+                                       if self.unavailable_secrets else '')
+        style = ttk.Style(self.window)
+        style.theme_use('clam')
+        style.configure('Field.TSpinbox', padding=6, bordercolor=BORDER, arrowsize=16)
+        style.configure('Field.TCombobox', arrowsize=15, padding=7, bordercolor=BORDER,
+                        arrowcolor=INK, lightcolor=CARD, darkcolor=CARD)
+        style.map('Field.TCombobox', fieldbackground=[('readonly', CARD)],
+                  background=[('readonly', BG)], selectbackground=[('readonly', CARD)],
+                  selectforeground=[('readonly', TEXT)])
+        self.window.config(bg=CARD)
+        rail = tk.Frame(self.window, bg=BG, width=px(self.window, 194))
+        rail.pack(side='left', fill='y')
+        rail.pack_propagate(False)
+        line(self.window, vertical=True)
+        brand = label(rail, ' 翻译助手', TEXT, 14, True,
+                      image=icon(rail, 'languages', ACCENT, 28), compound='left')
+        brand.pack(fill='x', padx=20, pady=(25, 26))
+        for name, title in NAV_ITEMS:
+            tab = button(rail, title, lambda key=name: self._show_page(key),
+                         NAV_ICONS[name], kind='flat', size=18)
+            tab.config(anchor='w', pady=px(tab, 11))
+            tab.pack(fill='x', padx=12, pady=2)
+            tab.unbind('<Enter>')
+            tab.unbind('<Leave>')
+            tab.bind('<Enter>', lambda e, k=name: self._paint_tab(k, True))
+            tab.bind('<Leave>', lambda e, k=name: self._paint_tab(k))
+            self.nav_buttons[name] = tab
+        footer = tk.Frame(rail, bg=BG, padx=22, pady=20)
+        footer.pack(fill='x', side='bottom')
+        label(footer, '主服务', MUTED, 9).pack(fill='x')
+        label(footer, textvariable=self.provider_var, bold=True).pack(fill='x', pady=(4, 0))
+
+        panel = tk.Frame(self.window, bg=CARD)
+        panel.pack(fill='both', expand=True)
+        actions = tk.Frame(panel, bg=CARD, padx=24, pady=14)
+        actions.pack(side='bottom', fill='x')
+        tk.Frame(panel, bg=BORDER, height=1).pack(side='bottom', fill='x')
+        button(actions, '保存并生效', self.save, 'save', kind='accent').pack(side='right')
+        button(actions, '取消', self.close, kind='flat').pack(side='right', padx=12)
+        label(actions, textvariable=self.status_var, color=MUTED, size=9).pack(
+            side='left', fill='x', expand=True)
+        header = tk.Frame(panel, bg=CARD, padx=28, pady=18)
+        header.pack(fill='x')
+        self.heading = label(header, size=16, bold=True)
+        self.heading.pack(side='left')
+        button(header, '翻译历史', self.app.open_history, 'history').pack(side='right')
+        line(panel)
+        self.content = tk.Frame(panel, bg=CARD)
+        self.content.pack(fill='both', expand=True)
+
+        for name, _ in NAV_ITEMS:
+            page = ScrollableFrame(self.content, bg=CARD)
+            self.page_frames[name] = page
+            self.page_scrolls[name] = page
+            getattr(self, '_page_' + name)(page.inner)
+            page.bind_wheel_children()
+        self.window.bind('<Control-s>', lambda _: self.save() if not self.recording else None)
+        self.window.bind('<Escape>', lambda _: self.close() if not self.recording else None)
+
+    def _paint_tab(self, name, hovered=False):
+        tab = self.nav_buttons[name]
+        selected = self.active_page == name
+        color = ACCENT_DARK if selected else INK
+        tab.config(bg=ACCENT_SOFT if selected else HOVER if hovered else BG, fg=color,
+                   font=(FONT, 10, 'bold' if selected else 'normal'),
+                   image=icon(tab, NAV_ICONS[name], color, 18))
+
+    def _show_page(self, name):
+        self.active_page = name
+        self.heading.config(text=dict(NAV_ITEMS)[name])
+        for key, page in self.page_frames.items():
+            self._paint_tab(key)
+            if key == name:
+                page.pack(fill='both', expand=True)
+            else:
+                page.pack_forget()
+
+    def _section(self, parent, title):
+        if parent.winfo_children():
+            tk.Frame(parent, bg=BORDER, height=1).pack(fill='x', pady=15)
+        label(parent, title, ACCENT, 10, True).pack(fill='x', pady=(4, 6))
+
+    def _row(self, parent, name):
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill='x', pady=8)
+        label(row, name, INK).pack(side='left', padx=(0, 16), pady=4)
+        return row
+
+    def _switch(self, parent, title, variable):
+        row = self._row(parent, title)
+        control = toggle(row, variable)
+        control.pack(side='right')
+        row.winfo_children()[0].bind('<Button-1>', lambda _: control.invoke())
+        return control
+
+    def _choice(self, parent, var, choices, width=14):
+        return ttk.Combobox(parent, textvariable=var, values=list(choices), width=width,
+                            state='readonly', font=(FONT, 10), style='Field.TCombobox')
+
+    def _number(self, parent, title, variable, lo, hi):
+        row = self._row(parent, title)
+        ttk.Spinbox(row, from_=lo, to=hi, width=8, textvariable=variable, justify='center',
+                    font=(FONT, 10), style='Field.TSpinbox').pack(side='right')
+
+    def _field(self, parent, text, var, secret=False):
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill='x', pady=6)
+        label(row, text, INK, width=13).pack(side='left')
+        edge = tk.Frame(row, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        edge.pack(side='left', fill='x', expand=True)
+        entry = tk.Entry(edge, textvariable=var, bg=CARD, fg=TEXT, font=(FONT, 10),
+                         relief='flat', highlightthickness=0, insertbackground=ACCENT,
+                         width=6, show='•' if secret else '')
+        entry.bind('<FocusIn>', lambda _: edge.config(highlightbackground=ACCENT))
+        entry.bind('<FocusOut>', lambda _: edge.config(highlightbackground=BORDER))
+        if secret:
+            def reveal():
+                visible = bool(entry['show'])
+                entry.config(show='' if visible else '•')
+                eye.config(image=icon(eye, 'eye-off' if visible else 'eye', INK, 16))
+            eye = button(edge, '', reveal, 'eye', kind='flat', hint='显示或隐藏密钥')
+            eye.pack(side='right')
+        entry.pack(side='left', fill='x', expand=True, padx=10, ipady=7)
         return entry
 
-    def _row_label(self, parent, text, row):
-        tk.Label(parent, text=text, bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
-            row=row, column=0, sticky='w', pady=3
-        )
+    def _language_pair(self, parent, source, target):
+        row = self._row(parent, '翻译方向')
+        dest = self._choice(row, target, [k for k, v in self.code_by_label.items()
+                                           if v != 'auto'], 10)
+        dest.pack(side='right')
 
-    def _build_basic_tab(self, parent):
-        parent.columnconfigure(1, weight=1)
+        def swap():
+            a, b = source.get(), target.get()
+            if self.code_by_label.get(a) != 'auto':
+                source.set(b)
+                target.set(a)
 
-        self._section_title(parent, '百度翻译 API', 0)
-        self._row_label(parent, 'APP ID', 1)
-        self._entry(parent, self.app_id_var, 1)
+        flip = button(row, '', swap, 'arrow-left-right', kind='flat', hint='交换语言')
+        flip.pack(side='right', padx=6)
+        src = self._choice(row, source, self.code_by_label, 10)
+        src.pack(side='right')
+        direction = label(row, '中文 → 英文    其他语言 → 中文', MUTED)
 
-        self._row_label(parent, '密钥', 2)
-        self.secret_entry = self._entry(parent, self.secret_var, 2, show='*')
-        tk.Checkbutton(
-            parent,
-            text='显示',
-            variable=self.show_secret,
-            command=self._toggle_secret,
-            bg=CARD,
-            fg=MUTED,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            selectcolor=CARD,
-            font=(FONT, 8),
-            bd=0,
-        ).grid(row=2, column=2, sticky='w', padx=(0, 4))
+        def update(*_):
+            locked = source is self.from_var and self.auto_direction_var.get()
+            if locked:
+                for field in (src, flip, dest):
+                    field.pack_forget()
+                direction.pack(side='right')
+            else:
+                direction.pack_forget()
+                dest.pack(side='right')
+                flip.pack(side='right', padx=6)
+                src.pack(side='right')
+            disabled = locked or self.code_by_label.get(source.get()) == 'auto'
+            flip.config(state='disabled' if disabled else 'normal')
 
-        test_row = tk.Frame(parent, bg=CARD)
-        test_row.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(8, 0))
-        self.test_button = tk.Button(
-            test_row,
-            text='测试翻译',
-            command=self.test_translation,
-            bg='#eff6ff',
-            fg=ACCENT_DARK,
-            activebackground='#dbeafe',
-            activeforeground=ACCENT_DARK,
-            relief='flat',
-            bd=0,
-            padx=14,
-            pady=5,
-            font=(FONT, 9),
-            cursor='hand2',
-        )
-        self.test_button.pack(side='left')
-        self.test_status = tk.Label(
-            test_row,
-            text='',
-            bg=CARD,
-            fg=MUTED,
-            font=(FONT, 8),
-            anchor='w',
-        )
-        self.test_status.pack(side='left', padx=(10, 0), fill='x', expand=True)
+        self.auto_direction_var.trace_add('write', update)
+        source.trace_add('write', update)
+        update()
 
-        self._separator(parent, 4)
+    def _page_basic(self, parent):
+        self._section(parent, '语言')
+        self._switch(parent, '智能判断中英文方向', self.auto_direction_var)
+        self._language_pair(parent, self.from_var, self.to_var)
+        self._section(parent, '剪贴板')
+        self._switch(parent, '剪贴板翻译后显示弹窗', self.show_popup_var)
+        self._switch(parent, '选中翻译后恢复原剪贴板', self.restore_clipboard_var)
+        self._switch(parent, '复制英文时自动翻译', self.auto_enabled_var)
+        self._section(parent, '更新')
+        self._switch(parent, '启动时检查新版本', self.update_check_var)
 
-        self._section_title(parent, '翻译方向', 5)
-        direction = tk.Frame(parent, bg=CARD)
-        direction.grid(row=6, column=0, columnspan=3, sticky='ew')
-        tk.Label(direction, text='源语言', bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side='left')
-        self.from_combo = ttk.Combobox(
-            direction,
-            textvariable=self.from_var,
-            values=list(self.code_by_label.keys()),
-            state='readonly',
-            width=10,
-            font=(FONT, 9),
-        )
-        self.from_combo.pack(side='left', padx=(8, 20))
-        tk.Label(direction, text='目标语言', bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side='left')
-        self.to_combo = ttk.Combobox(
-            direction,
-            textvariable=self.to_var,
-            values=list(self.code_by_label.keys()),
-            state='readonly',
-            width=10,
-            font=(FONT, 9),
-        )
-        self.to_combo.pack(side='left', padx=8)
+    def _page_service(self, parent):
+        self._section(parent, '主服务')
+        row = self._row(parent, '翻译引擎')
+        self.provider_combo = self._choice(row, self.provider_var, PROVIDER_LABELS.values(), 20)
+        self.provider_combo.pack(side='right')
+        self.provider_combo.bind('<<ComboboxSelected>>', self._on_provider_change)
+        self.edit_var = tk.StringVar(value=self.provider_var.get())
+        self._section(parent, '服务配置')
+        header = self._row(parent, '正在编辑')
+        self.edit_combo = self._choice(header, self.edit_var, PROVIDER_LABELS.values(), 20)
+        self.edit_combo.pack(side='right')
+        self.edit_combo.bind('<<ComboboxSelected>>', self._edit_provider)
+        self.provider_container = tk.Frame(parent, bg=CARD)
+        self.provider_container.pack(fill='x')
+        self.provider_frames = {}
+        self._build_provider_frames()
+        test = tk.Frame(parent, bg=CARD)
+        test.pack(fill='x', pady=(8, 0))
+        self.test_button = button(test, '测试翻译', self.test_translation, 'plug-zap', kind='tint')
+        self.test_button.pack(side='right')
+        self.test_status = label(test, color=MUTED, size=9)
+        self.test_status.pack(side='left', fill='x', expand=True, padx=(0, 8))
+        self._section(parent, '备用服务')
+        self.fallback_container = tk.Frame(parent, bg=CARD)
+        self.fallback_container.pack(fill='x')
+        self.fallback_checks = {}
+        for key, title in PROVIDER_LABELS.items():
+            self.fallback_checks[key] = tk.Checkbutton(
+                self.fallback_container, text=title, variable=self.fallback_vars[key],
+                font=(FONT, 10), fg=INK, bg=CARD, activebackground=CARD, anchor='w',
+                selectcolor=CARD, cursor='hand2', bd=0)
+        self._on_provider_change()
+        label(parent, '启用备用服务后，主服务失败时原文会发送给备用服务。', MUTED, 9,
+              wraplength=430, justify='left').pack(fill='x', pady=10)
 
-        self._separator(parent, 7)
+    def _build_provider_frames(self):
+        specs = {
+            'baidu': [
+                ('APP ID', self.baidu_app_id_var, False),
+                ('密钥', self.baidu_secret_var, True),
+            ],
+            'deepl': [
+                ('API Key', self.deepl_key_var, True),
+                ('API 地址', self.deepl_endpoint_var, False),
+            ],
+            'openai': [
+                ('API Key', self.openai_key_var, True),
+                ('Base URL', self.openai_base_url_var, False),
+                ('模型', self.openai_model_var, False),
+            ],
+            'ollama': [
+                ('Base URL', self.ollama_base_url_var, False),
+                ('模型', self.ollama_model_var, False),
+            ],
+            'google': [
+                ('API Key', self.google_key_var, True),
+                ('API 地址', self.google_endpoint_var, False),
+            ],
+            'azure': [
+                ('API Key', self.azure_key_var, True),
+                ('区域', self.azure_region_var, False),
+                ('API 地址', self.azure_endpoint_var, False),
+            ],
+            'tencent': [
+                ('SecretId', self.tencent_id_var, False),
+                ('SecretKey', self.tencent_key_var, True),
+                ('区域', self.tencent_region_var, False),
+            ],
+        }
 
-        self._section_title(parent, '快捷键', 8)
-        self._row_label(parent, '剪贴板翻译', 9)
-        self._entry(parent, self.clipboard_hotkey_var, 9)
-        self.clipboard_record_button = tk.Button(
-            parent,
-            text='录制',
-            command=lambda: self.start_record(
-                self.clipboard_hotkey_var, self.clipboard_record_button
-            ),
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            relief='flat',
-            bd=0,
-            padx=10,
-            pady=4,
-            font=(FONT, 8),
-            cursor='hand2',
-        )
-        self.clipboard_record_button.grid(row=9, column=2, padx=(0, 4))
+        for key, fields in specs.items():
+            frame = tk.Frame(self.provider_container, bg=CARD)
+            for name, var, secret in fields:
+                self._field(frame, name, var, secret)
+                var.trace_add('write', self._reset_test)
+            self.provider_frames[key] = frame
 
-        self._row_label(parent, '选中翻译鼠标键', 10)
-        ttk.Combobox(
-            parent,
-            textvariable=self.mouse_button_var,
-            values=MOUSE_BUTTONS,
-            state='readonly',
-            width=8,
-            font=(FONT, 9),
-        ).grid(row=10, column=1, sticky='w', padx=(10, 6), pady=3)
-        tk.Label(
-            parent,
-            text='x2 通常是上侧键，x 是另一个',
-            bg=CARD,
-            fg=MUTED,
-            font=(FONT, 8),
-        ).grid(row=10, column=2, sticky='w', padx=(0, 4))
+    def _current_provider(self):
+        return LABEL_TO_PROVIDER[self.provider_var.get()]
 
-        self._row_label(parent, '退出程序', 11)
-        self._entry(parent, self.exit_hotkey_var, 11)
-        self.exit_record_button = tk.Button(
-            parent,
-            text='录制',
-            command=lambda: self.start_record(self.exit_hotkey_var, self.exit_record_button),
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            relief='flat',
-            bd=0,
-            padx=10,
-            pady=4,
-            font=(FONT, 8),
-            cursor='hand2',
-        )
-        self.exit_record_button.grid(row=11, column=2, padx=(0, 4))
+    def _reset_test(self, *_):
+        self.test_status.config(text='')
+        self.test_revision = getattr(self, 'test_revision', 0) + 1
 
-    def _build_automation_tab(self, parent):
-        parent.columnconfigure(1, weight=1)
+    def _on_provider_change(self, event=None):
+        current = self._current_provider()
+        self.edit_var.set(self.provider_var.get())
+        self._edit_provider()
+        i = 0
+        for key, check in self.fallback_checks.items():
+            check.grid_forget()
+            if key != current:
+                check.grid(row=i // 3, column=i % 3, sticky='w', padx=(0, 12), pady=3)
+                i += 1
 
-        self._section_title(parent, '英文自动弹窗', 0)
-        tk.Checkbutton(
-            parent,
-            text='复制英文时自动翻译并弹窗',
-            variable=self.auto_enabled_var,
-            bg=CARD,
-            fg=TEXT,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            selectcolor=CARD,
-            font=(FONT, 9),
-            anchor='w',
-        ).grid(row=1, column=0, columnspan=3, sticky='w', pady=3)
+    def _edit_provider(self, event=None):
+        self._reset_test()
+        for name, frame in self.provider_frames.items():
+            if name == LABEL_TO_PROVIDER[self.edit_var.get()]:
+                frame.pack(fill='x')
+            else:
+                frame.pack_forget()
 
-        self._row_label(parent, '最少字符数', 2)
-        tk.Spinbox(
-            parent,
-            from_=1,
-            to=500,
-            width=6,
-            textvariable=self.min_length_var,
-            bg='#ffffff',
-            fg=TEXT,
-            relief='flat',
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=(FONT, 9),
-        ).grid(row=2, column=1, sticky='w', padx=(10, 6), pady=3)
+    def _page_hotkeys(self, parent):
+        self._section(parent, '键盘')
+        for name, var in [
+            ('剪贴板翻译', self.clipboard_hotkey_var),
+            ('选中翻译', self.selection_hotkey_var),
+            ('截图翻译', self.screenshot_hotkey_var),
+            ('暂停或恢复', self.toggle_auto_hotkey_var),
+            ('退出程序', self.exit_hotkey_var),
+        ]:
+            row = tk.Frame(parent, bg=CARD)
+            row.pack(fill='x')
+            record = button(row, '录制', None, 'keyboard')
+            record.config(command=lambda v=var, b=record: self.start_record(v, b))
+            record.pack(side='right', padx=(12, 0))
+            self._field(row, name, var)
+        self._section(parent, '鼠标')
+        self._choice(self._row(parent, '选中翻译侧键'), self.mouse_button_var,
+                     MOUSE_BUTTONS).pack(side='right')
 
-        self._row_label(parent, '最少英文词数', 3)
-        tk.Spinbox(
-            parent,
-            from_=1,
-            to=50,
-            width=6,
-            textvariable=self.min_words_var,
-            bg='#ffffff',
-            fg=TEXT,
-            relief='flat',
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=(FONT, 9),
-        ).grid(row=3, column=1, sticky='w', padx=(10, 6), pady=3)
+    def _page_auto(self, parent):
+        self._section(parent, '英文剪贴板')
+        self._switch(parent, '复制英文时自动翻译', self.auto_enabled_var)
+        self._language_pair(parent, self.auto_from_var, self.auto_to_var)
+        self._number(parent, '最少字符数', self.min_length_var, 1, 500)
+        self._number(parent, '最少英文词数', self.min_words_var, 1, 50)
+        self._number(parent, '自动关闭秒数（0 为常驻）', self.popup_seconds_var, 0, 60)
+        self._section(parent, '隐私')
+        self._field(parent, '排除程序', self.excluded_var)
 
-        self._row_label(parent, '弹窗自动关闭（秒）', 4)
-        tk.Spinbox(
-            parent,
-            from_=0,
-            to=60,
-            width=6,
-            textvariable=self.popup_seconds_var,
-            bg='#ffffff',
-            fg=TEXT,
-            relief='flat',
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=(FONT, 9),
-        ).grid(row=4, column=1, sticky='w', padx=(10, 6), pady=3)
-        tk.Label(
-            parent,
-            text='0 表示不自动关闭',
-            bg=CARD,
-            fg=MUTED,
-            font=(FONT, 8),
-        ).grid(row=4, column=2, sticky='w')
+    def _page_extensions(self, parent):
+        self._section(parent, '截图识别')
+        self._choice(self._row(parent, 'OCR 语言'), self.ocr_language_var,
+                     self.ocr_code_by_label, 18).pack(side='right')
+        self._section(parent, '译文朗读')
+        self._number(parent, '语速', self.speech_rate_var, -10, 10)
+        self._number(parent, '音量', self.speech_volume_var, 0, 100)
+        button(parent, '测试朗读', self._test_speech, 'volume-2', kind='tint').pack(
+            anchor='e', pady=12)
 
-        self._separator(parent, 5)
-
-    def _build_history_tab(self, parent):
-        parent.columnconfigure(1, weight=1)
-
-        self._section_title(parent, '翻译历史', 0)
-        tk.Checkbutton(
-            parent,
-            text='记录翻译历史（最多保留最近的记录）',
-            variable=self.history_enabled_var,
-            bg=CARD,
-            fg=TEXT,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            selectcolor=CARD,
-            font=(FONT, 9),
-            anchor='w',
-        ).grid(row=1, column=0, columnspan=3, sticky='w', pady=3)
-
-        tk.Checkbutton(
-            parent,
-            text='保存到本地（关闭后新记录只在内存中）',
-            variable=self.history_persist_var,
-            bg=CARD,
-            fg=TEXT,
-            activebackground=CARD,
-            activeforeground=TEXT,
-            selectcolor=CARD,
-            font=(FONT, 9),
-            anchor='w',
-        ).grid(row=2, column=0, columnspan=3, sticky='w', pady=3)
-
-        self._row_label(parent, '最多条数', 3)
-        tk.Spinbox(
-            parent,
-            from_=5,
-            to=500,
-            width=6,
-            textvariable=self.max_items_var,
-            bg='#ffffff',
-            fg=TEXT,
-            relief='flat',
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=ACCENT,
-            font=(FONT, 9),
-        ).grid(row=3, column=1, sticky='w', padx=(10, 6), pady=3)
-
-    def _toggle_secret(self):
-        self.secret_entry.config(show='' if self.show_secret.get() else '*')
-
-    def test_translation(self):
-        app_id = self.app_id_var.get().strip()
-        secret = self.secret_var.get().strip()
-        if not app_id or not secret:
-            messagebox.showwarning('提示', '请先填写 APP ID 和密钥。', parent=self.window)
+    def _test_speech(self):
+        try:
+            rate = max(-10, min(10, int(self.speech_rate_var.get())))
+            volume = max(0, min(100, int(self.speech_volume_var.get())))
+        except ValueError:
+            messagebox.showerror('无法朗读', '语速和音量必须是数字。', parent=self.window)
             return
 
-        from_lang = self.code_by_label.get(self.from_var.get(), 'zh')
-        to_lang = self.code_by_label.get(self.to_var.get(), 'en')
-        config = {
-            'baidu': {'app_id': app_id, 'secret_key': secret},
-            'translation': {
-                'from_lang': from_lang,
-                'to_lang': to_lang,
-                'max_retries': 1,
+        try:
+            speech.speak(
+                '这是一段朗读测试，一键翻译助手已就绪。',
+                rate=rate,
+                volume=volume,
+            )
+            self.status_var.set('正在朗读测试…')
+        except speech.SpeechError as exc:
+            messagebox.showerror('朗读失败', str(exc), parent=self.window)
+
+    # ------------------------------------------------------------------ 历史页
+
+    def _page_history(self, parent):
+        self._section(parent, '记录与存储')
+        self._switch(parent, '记录翻译历史', self.history_enabled_var)
+        self._switch(parent, '保存到本机', self.history_persist_var)
+        self._number(parent, '最多保留条数', self.max_items_var, 1, 500)
+
+    def _page_about(self, parent):
+        label(parent, ' 一键翻译助手', TEXT, 15, True, image=icon(parent, 'languages',
+              ACCENT, 32), compound='left').pack(anchor='w', pady=(12, 6))
+        label(parent, f'v{app_paths.APP_VERSION}   ·   MIT License', MUTED).pack(anchor='w')
+        self._section(parent, '应用')
+        for name, glyph, action in [
+            ('检查更新', 'refresh-cw', self.app.check_updates),
+            ('打开配置文件', 'file-text', self.app.open_config_file),
+            ('打开日志目录', 'folder-open', self._open_log_dir),
+            ('项目主页', 'external-link', self._open_project_page),
+        ]:
+            control = button(parent, name, action, glyph, kind='flat')
+            control.config(anchor='w')
+            control.pack(fill='x', pady=4)
+
+    def _open_log_dir(self):
+        try:
+            os.startfile(str(app_paths.log_path().parent))
+        except OSError as exc:
+            messagebox.showerror('打开失败', str(exc), parent=self.window)
+
+    def _open_project_page(self):
+        webbrowser.open('https://github.com/wsc-123/translation-tool')
+
+    # ------------------------------------------------------------------ 服务测试
+
+    def _provider_values(self):
+        return {
+            'baidu': {
+                'app_id': self.baidu_app_id_var.get().strip(),
+                'secret_key': self.baidu_secret_var.get().strip(),
+            },
+            'deepl': {
+                'api_key': self.deepl_key_var.get().strip(),
+                'endpoint': self.deepl_endpoint_var.get().strip(),
+            },
+            'openai': {
+                'api_key': self.openai_key_var.get().strip(),
+                'base_url': self.openai_base_url_var.get().strip(),
+                'model': self.openai_model_var.get().strip(),
+            },
+            'ollama': {
+                'base_url': self.ollama_base_url_var.get().strip(),
+                'model': self.ollama_model_var.get().strip(),
+            },
+            'google': {
+                'api_key': self.google_key_var.get().strip(),
+                'endpoint': self.google_endpoint_var.get().strip(),
+            },
+            'azure': {
+                'api_key': self.azure_key_var.get().strip(),
+                'region': self.azure_region_var.get().strip(),
+                'endpoint': self.azure_endpoint_var.get().strip(),
+            },
+            'tencent': {
+                'secret_id': self.tencent_id_var.get().strip(),
+                'secret_key': self.tencent_key_var.get().strip(),
+                'region': self.tencent_region_var.get().strip(),
             },
         }
 
+    def _validate_current_provider(self, provider, values):
+        if provider == 'baidu':
+            if not values['baidu']['app_id'] or not values['baidu']['secret_key']:
+                return '请填写百度翻译 APP ID 和密钥。'
+        elif provider == 'deepl':
+            if not values['deepl']['api_key']:
+                return '请填写 DeepL API Key。'
+        elif provider == 'openai':
+            if not values['openai']['api_key']:
+                return '请填写 OpenAI API Key。'
+            if not values['openai']['model']:
+                return '请填写 OpenAI 模型名称。'
+        elif provider == 'ollama':
+            if not values['ollama']['model']:
+                return '请填写 Ollama 模型名称。'
+        elif provider == 'google':
+            if not values['google']['api_key']:
+                return '请填写 Google Cloud Translation API Key。'
+        elif provider == 'azure':
+            if not values['azure']['api_key']:
+                return '请填写 Azure Translator API Key。'
+        elif provider == 'tencent':
+            if not values['tencent']['secret_id'] or not values['tencent']['secret_key']:
+                return '请填写腾讯云 SecretId 和 SecretKey。'
+        return ''
+
+    def test_translation(self):
+        provider = LABEL_TO_PROVIDER[self.edit_var.get()]
+        self.running_revision = self.test_revision
+        values = self._provider_values()
+        error = self._validate_current_provider(provider, values)
+        if error:
+            messagebox.showwarning('提示', error, parent=self.window)
+            return
+
+        config = config_utils.normalize_config({
+            'translation': {
+                'provider': provider,
+                'from_lang': 'zh',
+                'to_lang': 'en',
+                'max_retries': 1,
+                'timeout': 20,
+            },
+            'providers': values,
+        })
+
         self.test_button.config(state='disabled', text='测试中...')
-        self.test_status.config(text='正在请求百度翻译...', fg=MUTED)
+        self.test_status.config(text='正在请求翻译服务...', fg=MUTED)
         threading.Thread(target=self._run_test, args=(config,), daemon=True).start()
 
     def _run_test(self, config):
         try:
-            translator = BaiduTranslator(str(app_paths.config_path()), config=config)
-            result = translator.translate('你好，世界')
+            translator = create_translator(
+                str(app_paths.config_path()), config=config, strict=True
+            )
+            result = translator.translate('你好，世界', from_lang='zh', to_lang='en')
             self.test_queue.put(('ok', result))
         except (TranslationError, ConfigError) as exc:
             self.test_queue.put(('error', str(exc)))
         except Exception as exc:
             self.test_queue.put(('error', f'测试失败: {exc}'))
+
+    # ------------------------------------------------------------------ 录制/轮询
 
     def start_record(self, variable, button):
         if self.recording:
@@ -559,23 +818,30 @@ class SettingsWindow:
                 break
 
             self.test_button.config(state='normal', text='测试翻译')
+            if self.running_revision != self.test_revision:
+                continue
             if status == 'ok':
                 preview = ' '.join(message.split())[:36]
-                self.test_status.config(text=f'✓ 成功：{preview}', fg='#16a34a')
+                self.test_status.config(text=f'✓ 成功：{preview}', fg=SUCCESS)
             else:
-                self.test_status.config(text=f'✗ {message[:60]}', fg='#dc2626')
+                self.test_status.config(text=f'✗ {message[:60]}', fg=DANGER)
 
         self.window.after(120, self._poll)
+
+    # ------------------------------------------------------------------ 保存
 
     def save(self):
         if self.recording:
             messagebox.showinfo('提示', '请先完成快捷键录制。', parent=self.window)
             return
 
-        app_id = self.app_id_var.get().strip()
-        secret = self.secret_var.get().strip()
-        if not app_id or not secret:
-            messagebox.showerror('无法保存', 'APP ID 和密钥不能为空。', parent=self.window)
+        provider = self._current_provider()
+        values = self._provider_values()
+        error = self._validate_current_provider(provider, values)
+        if error:
+            self._show_page('service')
+            self._on_provider_change()
+            messagebox.showerror('无法保存', error, parent=self.window)
             return
 
         from_lang = self.code_by_label.get(self.from_var.get())
@@ -583,6 +849,29 @@ class SettingsWindow:
         if not from_lang or not to_lang:
             messagebox.showerror('无法保存', '请选择源语言和目标语言。', parent=self.window)
             return
+
+        auto_from = self.code_by_label.get(self.auto_from_var.get())
+        auto_to = self.code_by_label.get(self.auto_to_var.get())
+        if not auto_from or not auto_to:
+            messagebox.showerror('无法保存', '请选择自动翻译方向。', parent=self.window)
+            return
+
+        fallback = [
+            key for key in PROVIDER_LABELS
+            if key != provider and self.fallback_vars[key].get()
+        ]
+        for key in fallback:
+            error = self._validate_current_provider(key, values)
+            if error:
+                self._show_page('service')
+                self.edit_var.set(PROVIDER_LABELS[key])
+                self._edit_provider()
+                messagebox.showerror(
+                    '无法保存',
+                    f'备用服务「{PROVIDER_LABELS[key]}」配置不完整：{error}',
+                    parent=self.window,
+                )
+                return
 
         clipboard_hotkey = self.clipboard_hotkey_var.get().strip()
         exit_hotkey = self.exit_hotkey_var.get().strip()
@@ -595,20 +884,40 @@ class SettingsWindow:
             min_words = max(1, int(self.min_words_var.get()))
             popup_seconds = max(0, int(self.popup_seconds_var.get()))
             max_items = max(1, int(self.max_items_var.get()))
+            speech_rate = max(-10, min(10, int(self.speech_rate_var.get())))
+            speech_volume = max(0, min(100, int(self.speech_volume_var.get())))
         except ValueError:
             messagebox.showerror('无法保存', '数字项填写不合法。', parent=self.window)
             return
 
+        ocr_language = self.ocr_code_by_label.get(self.ocr_language_var.get(), '')
+
         updates = {
-            'baidu': {'app_id': app_id, 'secret_key': secret},
-            'translation': {'from_lang': from_lang, 'to_lang': to_lang},
+            'translation': {
+                'provider': provider,
+                'fallback': fallback,
+                'from_lang': from_lang,
+                'to_lang': to_lang,
+                'auto_direction': bool(self.auto_direction_var.get()),
+                'show_popup': bool(self.show_popup_var.get()),
+            },
+            'providers': values,
+            'baidu': {
+                'app_id': values['baidu']['app_id'],
+                'secret_key': values['baidu']['secret_key'],
+            },
             'hotkeys': {
                 'clipboard_translate': clipboard_hotkey,
+                'selection_translate': self.selection_hotkey_var.get().strip(),
                 'selection_translate_mouse_button': self.mouse_button_var.get(),
+                'toggle_auto_translate': self.toggle_auto_hotkey_var.get().strip(),
+                'screenshot_translate': self.screenshot_hotkey_var.get().strip(),
                 'exit': exit_hotkey,
             },
             'auto_translate': {
                 'enabled': bool(self.auto_enabled_var.get()),
+                'from_lang': auto_from,
+                'to_lang': auto_to,
                 'min_length': min_length,
                 'min_words': min_words,
                 'popup_seconds': popup_seconds,
@@ -618,7 +927,34 @@ class SettingsWindow:
                 'persist': bool(self.history_persist_var.get()),
                 'max_items': max_items,
             },
+            'privacy': {
+                'excluded_processes': config_utils.split_process_list(
+                    self.excluded_var.get()
+                ),
+            },
+            'behavior': {
+                'restore_clipboard_after_selection': bool(
+                    self.restore_clipboard_var.get()
+                ),
+            },
+            'updates': {
+                'check_on_startup': bool(self.update_check_var.get()),
+            },
+            'ocr': {
+                'language': ocr_language,
+            },
+            'speech': {
+                'rate': speech_rate,
+                'volume': speech_volume,
+            },
         }
+
+        for path in self.unavailable_secrets:
+            section = updates
+            for key in path[:-1]:
+                section = section[key]
+            if not section.get(path[-1]):
+                section.pop(path[-1], None)
 
         try:
             self.app.save_settings(updates)
@@ -634,6 +970,7 @@ class SettingsWindow:
         if self.recording:
             self.app.hotkeys_suspended = False
 
+        speech.stop()
         self.app.settings_window = None
         try:
             self.window.destroy()
@@ -651,198 +988,168 @@ class HistoryWindow:
         self.window.configure(bg=BG)
         self.window.resizable(True, True)
         self.window.protocol('WM_DELETE_WINDOW', self.close)
+        try:
+            self.window.iconbitmap(str(app_paths.icon_path()))
+        except tk.TclError:
+            pass
 
         self.status_var = tk.StringVar(value='')
+        self.search_var = tk.StringVar(value='')
         self._build()
+        self.search_var.trace_add('write', lambda *args: self.refresh())
         self.refresh()
         self._fit_window()
 
     def _fit_window(self):
-        """按内容大小和当前 DPI 调整窗口。"""
         self.window.update_idletasks()
-        required_width = self.window.winfo_reqwidth()
-        required_height = self.window.winfo_reqheight()
         left, top, work_width, work_height = self.app.get_work_area()
         scale = ui_scale(self.window)
 
-        width = min(max(required_width, int(720 * scale)), work_width - 40)
-        height = min(max(required_height, int(480 * scale)), work_height - 60)
-        x = left + max(0, (work_width - width) // 2)
-        y = top + max(0, (work_height - height) // 2)
+        width = min(int(960 * scale), work_width - 40)
+        height = min(int(640 * scale), work_height - 70)
+        self.window.minsize(min(width, int(680 * scale)), min(height, 440))
+        x = left + (work_width - width) // 2
+        y = top + (work_height - height) // 2
         self.window.geometry(f'{width}x{height}+{x}+{y}')
 
     def _build(self):
-        header = tk.Frame(self.window, bg=CARD)
-        header.pack(fill='x')
-        tk.Label(
-            header,
-            text='翻译历史',
-            bg=CARD,
-            fg=TEXT,
-            font=(FONT, 12, 'bold'),
-            anchor='w',
-            padx=18,
-            pady=12,
-        ).pack(side='left')
-        tk.Label(
-            header,
-            text='双击记录复制译文',
-            bg=CARD,
-            fg=MUTED,
-            font=(FONT, 8),
-            anchor='e',
-            padx=18,
-        ).pack(side='right')
-
-        body = tk.Frame(self.window, bg=BG, padx=14, pady=10)
+        win = self.window
+        win.config(bg=CARD)
+        toolbar = tk.Frame(win, bg=CARD, padx=20, pady=14)
+        toolbar.pack(fill='x')
+        label(toolbar, ' 翻译历史', TEXT, 15, True, image=icon(win, 'history', ACCENT, 23),
+              compound='left').pack(side='left')
+        for title, action, glyph in [('清空全部', self.clear_history, 'trash-2'),
+                                     ('导出全部', self.export_history, 'download'),
+                                     ('刷新', self.refresh, 'refresh-cw')]:
+            button(toolbar, '', action, glyph, kind='flat', hint=title, size=18).pack(
+                side='right', padx=3)
+        line(win)
+        status = tk.Frame(win, bg=CARD, padx=18, pady=12)
+        status.pack(side='bottom', fill='x')
+        tk.Frame(win, bg=BORDER, height=1).pack(side='bottom', fill='x')
+        self.copy_button = button(status, '复制译文', lambda: self.copy_selected('result'),
+                                  'copy', kind='accent')
+        self.copy_button.pack(side='right')
+        label(status, textvariable=self.status_var, color=MUTED, size=9).pack(
+            side='left', fill='x', expand=True)
+        body = tk.Frame(win, bg=CARD)
         body.pack(fill='both', expand=True)
-
-        style = ttk.Style(self.window)
-        scale = ui_scale(self.window)
-        style.configure('History.Treeview', rowheight=int(26 * scale), font=(FONT, 9))
-        style.configure('History.Treeview.Heading', font=(FONT, 9, 'bold'))
-
-        columns = ('time', 'source', 'source_text', 'result')
-        self.tree = ttk.Treeview(
-            body,
-            columns=columns,
-            show='headings',
-            style='History.Treeview',
-            selectmode='browse',
-        )
-        headings = {
-            'time': ('时间', int(130 * scale), 'w'),
-            'source': ('来源', int(70 * scale), 'w'),
-            'source_text': ('原文', int(250 * scale), 'w'),
-            'result': ('译文', int(250 * scale), 'w'),
-        }
-        for column, (text, width, anchor) in headings.items():
-            self.tree.heading(column, text=text)
-            self.tree.column(column, width=width, anchor=anchor, stretch=(column in ('source_text', 'result')))
-
-        scrollbar = ttk.Scrollbar(body, orient='vertical', command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        rail = tk.Frame(body, bg=BG, width=px(win, 275))
+        rail.pack(side='left', fill='y')
+        rail.pack_propagate(False)
+        line(body, True)
+        find = tk.Frame(rail, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        find.pack(fill='x', padx=14, pady=16)
+        label(find, image=icon(find, 'search')).pack(side='left', padx=8)
+        self.search = tk.Entry(find, textvariable=self.search_var, bg=CARD, fg=TEXT,
+                               relief='flat', bd=0, font=(FONT, 10), width=6)
+        button(find, '', lambda: self.search_var.set(''), 'x', kind='flat',
+               hint='清空搜索').pack(side='right')
+        self.search.pack(side='left', fill='x', expand=True)
+        win.bind('<Control-f>', lambda _: self.search.focus_set())
+        win.bind('<Escape>', lambda _: self.close())
+        style = ttk.Style(win)
+        style.theme_use('clam')
+        style.configure('History.Treeview', rowheight=px(win, 45), font=(FONT, 10),
+                        background=BG, fieldbackground=BG, foreground=INK,
+                        borderwidth=0, padding=0)
+        style.map('History.Treeview', foreground=[('selected', ACCENT_DARK)],
+                  background=[('selected', ACCENT_SOFT)])
+        self.tree = ttk.Treeview(rail, columns=('source_text',), show='',
+                                 style='History.Treeview', selectmode='browse')
+        self.tree.column('source_text', width=1, stretch=True)
+        bar = ttk.Scrollbar(rail, command=self.tree.yview)
+        def scroll(first, last):
+            bar.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                bar.pack_forget()
+            elif not bar.winfo_manager():
+                bar.pack(side='right', fill='y', before=self.tree)
+        self.tree.config(yscrollcommand=scroll)
         self.tree.pack(side='left', fill='both', expand=True)
-        scrollbar.pack(side='right', fill='y')
+        self.tree.bind('<<TreeviewSelect>>', self._show_entry)
+        detail = tk.Frame(body, bg=CARD, padx=24, pady=14)
+        detail.pack(side='left', fill='both', expand=True)
+        actions = tk.Frame(detail, bg=CARD)
+        actions.pack(fill='x', pady=(0, 12))
+        self.delete_button = button(actions, '', self.delete_selected, 'trash-2',
+                                    kind='danger', hint='删除记录')
+        self.delete_button.pack(side='right')
+        self.pin_button = button(actions, '', self.toggle_pin, 'pin', kind='flat',
+                                 hint='置顶或取消置顶')
+        self.pin_button.pack(side='right')
+        self.meta = label(actions, color=MUTED, size=9)
+        self.meta.pack(side='left', fill='x', expand=True)
+        self.boxes = {}
+        for field, title in [('source_text', '原文'), ('result', '译文')]:
+            if field == 'result':
+                line(detail)
+            strip = tk.Frame(detail, bg=CARD)
+            strip.pack(fill='x', pady=(10, 8))
+            label(strip, title, ACCENT if field == 'result' else MUTED, bold=True).pack(side='left')
+            if field == 'source_text':
+                self.original_button = button(strip, '', lambda: self.copy_selected('source_text'),
+                                              'copy', kind='flat', hint='复制原文')
+                self.original_button.pack(side='right')
+            self.boxes[field] = reader(detail, 12 if field == 'result' else 11,
+                                       TEXT if field == 'result' else INK)
 
         self.tree.bind('<Double-1>', lambda event: self.copy_selected('result'))
+        self.tree.bind('<Return>', lambda event: self.copy_selected('result'))
+        self.tree.bind('<Delete>', lambda event: self.delete_selected())
+        self.tree.bind('<Button-3>', self._show_context_menu)
 
-        footer = tk.Frame(self.window, bg=BG, padx=14, pady=12)
-        footer.pack(fill='x')
+        self.context_menu = tk.Menu(self.window, tearoff=0)
+        self.context_menu.add_command(
+            label='复制译文', command=lambda: self.copy_selected('result')
+        )
+        self.context_menu.add_command(
+            label='复制原文', command=lambda: self.copy_selected('source_text')
+        )
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label='置顶/取消', command=self.toggle_pin)
+        self.context_menu.add_command(label='删除', command=self.delete_selected)
 
-        tk.Label(
-            footer,
-            textvariable=self.status_var,
-            bg=BG,
-            fg=MUTED,
-            font=(FONT, 8),
-        ).pack(side='left')
+    def _show_context_menu(self, event):
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.selection_set(item)
+            try:
+                self.context_menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self.context_menu.grab_release()
 
-        tk.Button(
-            footer,
-            text='关闭',
-            command=self.close,
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            activeforeground=TEXT,
-            relief='flat',
-            bd=0,
-            padx=16,
-            pady=7,
-            font=(FONT, 9),
-            cursor='hand2',
-        ).pack(side='right')
-
-        tk.Button(
-            footer,
-            text='刷新',
-            command=self.refresh,
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            activeforeground=TEXT,
-            relief='flat',
-            bd=0,
-            padx=14,
-            pady=7,
-            font=(FONT, 9),
-            cursor='hand2',
-        ).pack(side='right', padx=(0, 8))
-
-        tk.Button(
-            footer,
-            text='清空',
-            command=self.clear_history,
-            bg='#fef2f2',
-            fg='#dc2626',
-            activebackground='#fee2e2',
-            activeforeground='#dc2626',
-            relief='flat',
-            bd=0,
-            padx=14,
-            pady=7,
-            font=(FONT, 9),
-            cursor='hand2',
-        ).pack(side='right', padx=(0, 8))
-
-        tk.Button(
-            footer,
-            text='复制原文',
-            command=lambda: self.copy_selected('source_text'),
-            bg='#f1f5f9',
-            fg='#334155',
-            activebackground='#e2e8f0',
-            activeforeground=TEXT,
-            relief='flat',
-            bd=0,
-            padx=14,
-            pady=7,
-            font=(FONT, 9),
-            cursor='hand2',
-        ).pack(side='right', padx=(0, 8))
-
-        tk.Button(
-            footer,
-            text='复制译文',
-            command=lambda: self.copy_selected('result'),
-            bg=ACCENT,
-            fg='#ffffff',
-            activebackground=ACCENT_DARK,
-            activeforeground='#ffffff',
-            relief='flat',
-            bd=0,
-            padx=16,
-            pady=7,
-            font=(FONT, 9, 'bold'),
-            cursor='hand2',
-        ).pack(side='right', padx=(0, 8))
+    def _show_entry(self, event=None):
+        selected = self.tree.selection()
+        item = self.entries.get(selected[0], {}) if selected else {}
+        for key, box in self.boxes.items():
+            set_text(box, item.get(key, ''))
+        info = '   ·   '.join([item.get('source', ''), item.get('time', '')])
+        self.meta.config(text=info if item else '没有匹配的记录' if self.search_var.get() else '暂无记录')
+        for control in [self.delete_button, self.original_button, self.copy_button, self.pin_button]:
+            control.config(state='normal' if item else 'disabled')
+        name = 'pin-off' if item.get('pinned') else 'pin'
+        self.pin_button.config(image=icon(self.pin_button, name, INK, 16))
 
     def refresh(self):
-        for row in self.tree.get_children():
-            self.tree.delete(row)
-
+        selected = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        query = self.search_var.get().strip()
         self.entries = {}
-        for index, entry in enumerate(self.app.history.items()):
-            iid = str(index)
-            self.tree.insert(
-                '',
-                'end',
-                iid=iid,
-                values=(
-                    entry.get('time', ''),
-                    entry.get('source', ''),
-                    self._preview(entry.get('source_text', '')),
-                    self._preview(entry.get('result', '')),
-                ),
-            )
-            self.entries[iid] = entry
-
-        count = len(self.entries)
-        if count:
-            self.status_var.set(f'共 {count} 条记录')
-        else:
-            self.status_var.set('暂无历史记录')
+        for item in self.app.history.items(query):
+            iid = item.get('id') or str(len(self.entries))
+            self.entries[iid] = item
+            prefix = '  ★  ' if item.get('pinned') else '      '
+            title = self._preview(item.get('source_text', ''))
+            self.tree.insert('', 'end', iid=iid, values=(prefix + title,))
+        if self.entries:
+            iid = selected[0] if selected and selected[0] in self.entries else next(iter(self.entries))
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+        self._show_entry()
+        self.status_var.set(f'共 {len(self.entries)} 条记录')
 
     def _preview(self, text):
         return ' '.join(str(text).split())[:80]
@@ -865,8 +1172,56 @@ class HistoryWindow:
         self.app.remember_ignored_clipboard_text(text)
         self.status_var.set('已复制译文' if field == 'result' else '已复制原文')
 
+    def toggle_pin(self):
+        selection = self.tree.selection()
+        if not selection:
+            self.status_var.set('请先选择一条记录')
+            return
+
+        self.app.history.toggle_pin(selection[0])
+        self.refresh()
+        self.status_var.set('已更新置顶状态')
+
+    def delete_selected(self):
+        selection = self.tree.selection()
+        if not selection:
+            self.status_var.set('请先选择一条记录')
+            return
+
+        entry = self.entries.get(selection[0], {})
+        preview = self._preview(entry.get('source_text', ''))[:30]
+        if not messagebox.askyesno(
+            '删除记录', f'确定删除这条记录？\n{preview}', parent=self.window
+        ):
+            return
+
+        self.app.history.remove(selection[0])
+        self.refresh()
+        self.status_var.set('已删除记录')
+
+    def export_history(self):
+        if not self.app.history.items():
+            self.status_var.set('暂无可导出的记录')
+            return
+
+        path = filedialog.asksaveasfilename(
+            parent=self.window,
+            title='导出翻译历史',
+            defaultextension='.csv',
+            initialfile='翻译历史.csv',
+            filetypes=[('CSV 文件', '*.csv'), ('Markdown 文件', '*.md'), ('所有文件', '*.*')],
+        )
+        if not path:
+            return
+
+        try:
+            self.app.history.export(path)
+            self.status_var.set(f'已导出：{path}')
+        except OSError as exc:
+            messagebox.showerror('导出失败', str(exc), parent=self.window)
+
     def clear_history(self):
-        if not self.entries:
+        if not self.app.history.items():
             return
 
         if not messagebox.askyesno('清空历史', '确定清空所有翻译历史？', parent=self.window):

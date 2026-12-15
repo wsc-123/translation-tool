@@ -1,4 +1,6 @@
 from text_filters import (
+    contains_cjk,
+    detect_direction,
     is_probably_english_text,
     looks_like_code,
     looks_like_url_or_path,
@@ -9,6 +11,13 @@ from text_filters import (
 def test_normalize_text_collapses_whitespace():
     assert normalize_text("  hello\n\nworld  ") == "hello world"
     assert normalize_text(None) == ""
+
+
+def test_detect_direction_uses_script():
+    assert detect_direction("你好，世界") == ('zh', 'en')
+    assert detect_direction("Hello world") == ('auto', 'zh')
+    assert contains_cjk("你好")
+    assert not contains_cjk("hello")
 
 
 def test_accepts_normal_english_sentence():

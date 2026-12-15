@@ -78,3 +78,20 @@ def test_apply_config_reloads_all_sections(monkeypatch, tmp_path):
     assert app.clipboard_hotkey == 'f8'
     assert app.exit_hotkey == 'ctrl+shift+w'
     assert app.history.kwargs['max_items'] == 20
+
+
+def test_app_starts_in_degraded_mode_without_provider(monkeypatch, tmp_path):
+    monkeypatch.setattr(h.app_paths, 'config_path', lambda: tmp_path / 'config.json')
+    monkeypatch.setattr(h.app_paths, 'history_path', lambda: tmp_path / 'history.json')
+
+    app = h.TranslationHotkey()
+
+    assert app.translator is None
+    assert app.updates == h.DEFAULT_UPDATES
+
+    notices = []
+    app.show_notification = lambda title, message, launch=None: notices.append(title)
+    assert app.translate_text('hello') == ''
+    assert notices == ['未配置翻译服务']
+    app.auto_jobs.shutdown()
+    app.executor.shutdown(wait=False, cancel_futures=True)

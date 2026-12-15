@@ -1,13 +1,16 @@
 """运行路径与日志：兼容源码运行和 PyInstaller 打包后的 exe。"""
 
 import logging
+import logging.handlers
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 APP_NAME = "QuickTranslationTool"
 APP_TITLE = "翻译助手"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.6.0"
 
 
 def is_frozen():
@@ -69,12 +72,45 @@ def history_path():
     return data_dir() / 'history.json'
 
 
+def temp_dir():
+    """截图 OCR 等临时文件的目录，跟随可写数据目录。"""
+    path = data_dir() / 'tmp'
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.resolve() != path.parent.resolve() / 'tmp':
+        raise OSError('截图目录不能指向其他目录')
+    return path
+
+
+def cleanup_temp_files(max_age_seconds=3600):
+    """清理程序自己的临时文件，避免截图文件长期堆积。"""
+    cutoff = time.time() - max_age_seconds
+    try:
+        directory = temp_dir()
+        for item in directory.iterdir():
+            if not re.fullmatch(r'screenshot-[0-9]+\.png', item.name):
+                continue
+            try:
+                if not item.is_symlink() and item.is_file() and item.stat().st_mtime < cutoff:
+                    item.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("无法清理临时截图 %s", item.name)
+    except OSError:
+        logging.warning("截图目录不可用，已跳过清理")
+
+
 def setup_logging():
     """配置日志：始终写文件，源码运行时同时输出到控制台。"""
-    handlers = []
+    handlers: list[logging.Handler] = []
 
     try:
-        handlers.append(logging.FileHandler(log_path(), encoding='utf-8'))
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_path(),
+                maxBytes=1_000_000,
+                backupCount=3,
+                encoding='utf-8',
+            )
+        )
     except OSError:
         pass
 
